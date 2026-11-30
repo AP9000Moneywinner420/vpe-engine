@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 SPORT = "NFL"
-VERSION = "NFL v15.34"
+VERSION = "NFL v15.35"
 
 # ==================== data ====================
 
@@ -1535,7 +1535,7 @@ def build_log_rows(placed, score, cfg, unit, slip, stamp):
              "player": " + ".join(f"{o[0]['player']} {o[0]['side']} {o[0]['line']:g} {o[0]['market']}" for o in out),
              "side": np.nan, "odds": podds, "book": _book(b0), "units": round(stake / unit, 2),
              "stake_usd": stake, "boost_pct": boost or np.nan, "face_usd": _face(b0), "bonus_bet": _bonus(b0),
-             "suggested": ("lean" if vpe_par.get("lean") else "yes") if vpe_par else "no",
+             "suggested": (("no" if LEAN.get("off") else "lean") if vpe_par.get("lean") else "yes") if vpe_par else "no",   # v15.35: a reference build (VPE said SAVE IT) is his own pick
              "rec_stake_usd": vpe_par["stake_usd"] if vpe_par else 0.0,
              "note": ("same-game legs: model treats them as independent, real odds of all hitting differ. " if same_game else "")
                      + ("" if pd.isna(b0["note"]) else str(b0["note"]))}
@@ -1569,6 +1569,8 @@ def build_log_rows(placed, score, cfg, unit, slip, stamp):
                     v = "VPE lean parlay (best available, no edge)" if ee <= 0 else "VPE lean parlay (+EV at the price taken)"
                 if v == "small +EV, below tiers":
                     v = "+EV parlay" if eb > 0 else "+EV only with boost"
+                if vpe_par and vpe_par.get("lean") and LEAN.get("off"):
+                    v = "reference build: VPE said SAVE IT (his own pick) -> " + v
                 if boost_unused:
                     v = boost_unused + f" -> {v}"
                 r.update({"model_prob": round(prob, 3), "blend_prob": round(prob, 3), "tier": te or "off_model",
@@ -3162,6 +3164,69 @@ def cmd_sgpbuild(a):
     print("\n  These are candidates, not picks: the verdict depends on the price the app shows. No price, no verdict.")
 
 
+# ---------- SLIP CHECK (weekly review 11/30: parlays VPE could not score went 1-15) ----------
+# Prices ANY ticket at fair odds with no model opinion: game lines, props, alt lines, markets VPE has no projection for.
+# A leg found in bets_all.csv uses its saved fair chance; any other leg is priced from the odds typed with it.
+def _slip_fair_from_odds(o, game):
+    o = str(o).replace(" ", "")
+    if "/" in o:                                   # both sides given: "-180/+150"
+        x, y = [float(v.replace("+", "")) for v in o.split("/")[:2]]
+        return no_vig(x, y)[0], "both prices"
+    v = float(o.replace("+", ""))
+    hold = 0.048 if game else (0.07 if v < 150 else 0.12)   # one price only: take out a typical cut for that kind of line
+    return min(implied_prob(v) / (1 + hold), 0.97), "one price, typical cut removed"
+
+
+def cmd_slip(a):
+    """--leg "Name or TEAM;market;Over|Under;line[;odds or over/under odds]" (repeat) --price +888 [--boost 30] [--fee 3]"""
+    d = pd.read_csv(a.all) if os.path.exists(a.all) else pd.DataFrame(columns=["player", "market", "side", "line", "market_prob"])
+    if len(d):
+        d = d[d["market_prob"].notna()].copy()
+        d["_k"] = d["player"].astype(str).map(lambda x: norm_name(x) if "@" not in x else x.upper().replace(" ", ""))
+    legs, games = [], []
+    for s_ in a.leg:
+        t = [x.strip() for x in s_.split(";")]
+        if len(t) < 4:
+            sys.exit(f'SLIP: can\'t read the leg "{s_}". Format: "Name or TEAM;market;Over|Under;line;odds".')
+        mk_raw = t[1].lower()
+        mk = mk_raw if mk_raw in ("spread", "ml", "total", "moneyline") else canon_market(t[1])
+        mk = "ml" if mk == "moneyline" else mk
+        game = mk in ("spread", "ml", "total")
+        sd = "Over" if t[2].title() in ("Over", "Yes") else "Under"
+        ln = float(t[3] or 0)
+        key = t[0].upper().replace(" ", "") if "@" in t[0] else norm_name(t[0])
+        r = d[(d["_k"] == key) & (d["market"] == mk) & (d["side"] == sd) & ((d["line"].astype(float) - ln).abs() < 0.01)] if len(d) else d
+        if len(r):
+            r = r.iloc[0]
+            p = float(r["market_prob"]) * (1 - (0.0 if game else PROFIT["prop_cut"]))
+            src, gid = "VPE's saved fair chance for this exact line", str(r.get("game_id", ""))
+        elif len(t) > 4 and t[4]:
+            p, src = _slip_fair_from_odds(t[4], game)
+            p, gid = p * (1 - (0.0 if game else PROFIT["prop_cut"])), ""
+        else:
+            sys.exit(f'SLIP: "{t[0]} {sd} {ln:g} {mk}" is not a line VPE scored, so its price is needed: add ";odds" to that leg '
+                     '(both sides if shown, e.g. ";-180/+150").')
+        legs.append({"label": f"{t[0]} {sd} {ln:g} {mk}", "p": p, "src": src, "gid": gid})
+        if gid:
+            games.append(gid)
+    joint = float(np.prod([l["p"] for l in legs]))
+    price = float(str(a.price).replace("+", "")); dec = american_to_decimal(price)
+    val = joint * (1 + (dec - 1) * (1 + a.boost / 100)) / (1 + a.fee / 100) - 1
+    need = 1 + ((1 + PROFIT["use"]) * (1 + a.fee / 100) / max(joint, 1e-9) - 1) / (1 + a.boost / 100)
+    print(f"\nSLIP CHECK - {len(legs)} leg(s) at fair prices, no model opinion")
+    for l in legs:
+        print(f"  {l['label']:46s} fair chance {l['p']:.1%}  ({l['src']})")
+    print(f"  all legs: {joint:.1%} -> fair price {decimal_to_american(1 / max(joint, 1e-9)):+d} | ticket price {int(price):+d}"
+          + (f" with the {a.boost:g}% boost" if a.boost else " (no boost)") + (f", {a.fee:g}% fee" if a.fee else ""))
+    print(f"  FAIR-PRICE VALUE: {val:+.1%} of the stake | "
+          + ("USE IT" if val >= PROFIT["use"] else ("THIN: small plus" if val >= 0 else f"MINUS: on average this ticket gives back {-val:.0%} of what is staked"))
+          + f" | it would need {decimal_to_american(max(need, 1.01)):+d} or longer to be worth using | hits about {joint:.0%} of the time")
+    if len(games) != len(set(games)):
+        print("  NOTE: two or more legs are from the same game. This check treats legs as unrelated; for a same-game ticket use `sgp`, "
+              "which measures how the legs move together.")
+    print("  This is arithmetic on the prices, not a prediction. Rate-only: say the number, never tell him what to stake.")
+
+
 def cmd_links(a):
     """v2.33: one-tap bet-slip links (from the odds feed's links.csv) for every bet VPE suggests tonight: straight picks,
     the parlay's legs, leans and BOOK GAP takes. A link opens that book's bet slip with the line loaded."""
@@ -3659,7 +3724,7 @@ def _boost_parlay_core(pool, book, boost, stake, min_legs=2, max_legs=4, min_dec
     # both sides in the candidate list (low-vig legs skew Under, and the Unders cap would block every combo)
     ranked = pd.concat([ranked[ranked["side"] == sd].head(PARLAY["pool"] // 2 + 1) for sd in ("Over", "Under")])
     cand, best, allc = ranked.to_dict("records"), None, []
-    for n in range(max(min_legs, 2), max_legs + 1):
+    for n in range(max(min_legs, 1), max_legs + 1):   # v15.35: a boost that allows a single bet (`1leg`) can be built on one leg
         for combo in itertools.combinations(cand, n):
             if len({str(c["game_id"]) for c in combo}) < n:
                 continue
@@ -3749,7 +3814,7 @@ def print_boost(a, allp, stake, cols, keys):
         print("  REFERENCE ONLY (not +EV: SAVE this boost). If it is used anyway, this is the least-bad build; it is not a VPE pick" if LEAN.get("off")
               else "  LEAN - BEST AVAILABLE BOOST: no edge, but if you use this boost tonight, this is the least-bad way")
     ev, p, p_mkt, dec, dec_eff, combo = r
-    print(f"  PLACE AT {BOOK_NAME.get(bbook, bbook).upper()} | {len(combo)} legs | est. odds {decimal_to_american(dec):+d} -> "
+    print(f"  PLACE AT {BOOK_NAME.get(bbook, bbook).upper()} | {len(combo)} leg{'' if len(combo) == 1 else 's'} | est. odds {decimal_to_american(dec):+d} -> "
           f"{decimal_to_american(dec_eff):+d} boosted | ${stake:.2f} pays ~${stake * dec_eff:.2f} | hit chance {p:.1%} "
           f"(market {p_mkt:.1%}) | EV {ev:+.0%} (EV at market odds alone {p_mkt * dec_eff - 1:+.0%}) | "
           f"Unders {sum(c['side'] == 'Under' for c in combo)}")
@@ -4524,7 +4589,7 @@ def print_boost_spec(spec, allp, stake, cols, keys, used, a):
     if spec.get("leg_min") is not None and len(pool):
         pool = pool[pool["dec_" + bbook] >= american_to_decimal(spec["leg_min"]) - 1e-9]
     print(f"\n=== BOOST PARLAY {spec['label']}: {boost:g}% profit boost at {BOOK_NAME.get(bbook, bbook)} ===")
-    rules = ((f"exactly {lo} legs" if lo == hi else f"{lo}-{hi} legs") + (f", min total odds {int(spec['min_odds']):+d}" if spec.get("min_odds") else "")
+    rules = (((f"exactly {lo} leg" + ("" if lo == 1 else "s")) if lo == hi else f"{lo}-{hi} legs") + (f", min total odds {int(spec['min_odds']):+d}" if spec.get("min_odds") else "")
              + (f", every leg {int(spec['leg_min']):+d} or longer" if spec.get("leg_min") is not None else "")
              + (f", {'player props' if spec['only'] == 'props' else 'game lines'} only" if spec.get("only") else "")
              + (f", stake capped at ${spec['max_bet']:g}" if spec.get("max_bet") else "")
@@ -4553,7 +4618,7 @@ def print_boost_spec(spec, allp, stake, cols, keys, used, a):
         print("  REFERENCE ONLY (not +EV: SAVE this boost). If it is used anyway, this is the least-bad build; it is not a VPE pick" if LEAN.get("off")
               else "  LEAN - BEST AVAILABLE BOOST: no edge; only if you use this boost tonight anyway, this is the least-bad way")
     ev, p, p_mkt, dec, dec_eff, combo = r
-    print(f"  PLACE AT {BOOK_NAME.get(bbook, bbook).upper()} | {len(combo)} legs | est. odds {decimal_to_american(dec):+d} -> "
+    print(f"  PLACE AT {BOOK_NAME.get(bbook, bbook).upper()} | {len(combo)} leg{'' if len(combo) == 1 else 's'} | est. odds {decimal_to_american(dec):+d} -> "
           f"{decimal_to_american(dec_eff):+d} boosted | ${stake:.2f} pays ~${stake * dec_eff:.2f} | hit chance {p:.1%} "
           f"(market {p_mkt:.1%}) | EV {ev:+.0%} (EV at market odds alone {p_mkt * dec_eff - 1:+.0%}) | "
           f"Unders {sum(c['side'] == 'Under' for c in combo)}")
@@ -5113,6 +5178,8 @@ if __name__ == "__main__":
     bgp_.add_argument("--book-a", default="fanduel"); bgp_.add_argument("--book-b", default="draftkings")
     bgp_.add_argument("--games-a"); bgp_.add_argument("--games-b"); bgp_.add_argument("--fair"); bgp_.add_argument("--all", default="bets_all.csv"); bgp_.add_argument("--date")
     bgp_.add_argument("--out", default="bookgap.csv"); bgp_.add_argument("--sheet-out", default="bookgap_new.json"); bgp_.add_argument("--slip", default="slip.csv")
+    slp_ = sub.add_parser("slip"); slp_.add_argument("--all", default="bets_all.csv"); slp_.add_argument("--leg", action="append", required=True)
+    slp_.add_argument("--price", required=True); slp_.add_argument("--boost", type=float, default=0.0); slp_.add_argument("--fee", type=float, default=0.0)
     lk_ = sub.add_parser("links"); lk_.add_argument("--links", default="links.csv"); lk_.add_argument("--bets", default="bets.csv"); lk_.add_argument("--leans", default="leans.csv")
     lk_.add_argument("--parlays", default="vpe_parlays.json"); lk_.add_argument("--gaps", default="bookgap.csv")
     ld_ = sub.add_parser("linediff"); ld_.add_argument("--a", required=True, help="earlier props CSV"); ld_.add_argument("--b", required=True, help="later props CSV"); ld_.add_argument("--log"); ld_.add_argument("--date")
@@ -5170,6 +5237,6 @@ if __name__ == "__main__":
     f.add_argument("--profile"); f.add_argument("--week", type=int); f.add_argument("--season", type=int); f.add_argument("--date")
     a = ap.parse_args()
     {"check": cmd_check, "board": cmd_board, "grade": cmd_grade, "lines": cmd_lines, "log": cmd_log,
-     "parlay": cmd_parlay, "sgp": cmd_sgp, "sgpbuild": cmd_sgpbuild, "final": cmd_final, "sheet": cmd_sheet, "shadow": cmd_shadow, "learn": cmd_learn, "menu": cmd_menu, "sweep": cmd_sweep, "exposure": cmd_exposure, "linediff": cmd_linediff, "bookgap": cmd_bookgap, "links": cmd_links, "scoreboard": cmd_scoreboard, "newsflash": cmd_newsflash, "close": cmd_close, "status": cmd_status,
+     "parlay": cmd_parlay, "slip": cmd_slip, "sgp": cmd_sgp, "sgpbuild": cmd_sgpbuild, "final": cmd_final, "sheet": cmd_sheet, "shadow": cmd_shadow, "learn": cmd_learn, "menu": cmd_menu, "sweep": cmd_sweep, "exposure": cmd_exposure, "linediff": cmd_linediff, "bookgap": cmd_bookgap, "links": cmd_links, "scoreboard": cmd_scoreboard, "newsflash": cmd_newsflash, "close": cmd_close, "status": cmd_status,
      "takeif": cmd_takeif, "frames": cmd_frames, "explain": cmd_explain, "reprice": cmd_reprice, "crosscheck": cmd_crosscheck, "fetchpages": cmd_fetchpages}[a.cmd](a)
 
