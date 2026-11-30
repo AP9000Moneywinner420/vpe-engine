@@ -3438,7 +3438,7 @@ def cmd_slip(a):
         if len(t) < 4:
             sys.exit(f'SLIP: can\'t read the leg "{s_}". Format: "Name or TEAM;market;Over|Under;line;odds".')
         mk_raw = t[1].lower()
-        mk = mk_raw if mk_raw in ("spread", "ml", "total", "moneyline") else canon_market(t[1])
+        mk = mk_raw if mk_raw in ("spread", "ml", "total", "moneyline") else (canon_market(t[1]) or t[1])
         mk = "ml" if mk == "moneyline" else mk
         game = mk in ("spread", "ml", "total")
         sd = "Over" if t[2].title() in ("Over", "Yes") else "Under"
