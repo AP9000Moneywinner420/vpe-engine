@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 
 SPORT = "NBA"
-VERSION = "NBA v2.42.0"
+VERSION = "NBA v2.43.0"
 
 # ==================== data ====================
 
@@ -2657,9 +2657,15 @@ def set_calib(path, sport):
     return w, bias
 
 
+LEAN_CAP = 0.10
+
+
 def blend_leg(model_p, market_p, market=None, side=None):
     """VPE win chance = learned mix of model and no-vig market, + the market's learned Over-rate correction."""
     w = _mw(market)
+    # v2.43: a disagreement past LEAN_CAP is treated as missing news, not as confidence (graded: leans of 3-10 pts were
+    # partly real, leans past 10 pts were not), so the model's chance is held within LEAN_CAP of the fair price first
+    model_p = market_p + np.clip(np.asarray(model_p, dtype=float) - np.asarray(market_p, dtype=float), -LEAN_CAP, LEAN_CAP)
     p = w * model_p + (1 - w) * market_p
     b = PARLAY.get("side_bias") or {}
     if market is not None and b:
@@ -2944,7 +2950,7 @@ def cmd_learn(a):
     pk_ = {str(r["key"]) for (kd, _), r in prev.items() if kd == "kill" and str(r["value"]).strip() in ("1", "1.0")}
     if not any(kd == "kill" for (kd, _) in prev):
         pk_ = {"odds:short"}
-    kill_, trows = (retune(a.log, getattr(a, "tune_log", None), pk_, today) if getattr(a, "log", None) and os.path.exists(a.log) else (pk_, []))
+    kill_, trows = retune(getattr(a, "log", None), getattr(a, "tune_log", None), pk_, today, lines=d)
     for k_ in sorted(kill_ | pk_):
         out.append([SPORT, "kill", k_, 1 if k_ in kill_ else 0, "", "KILL list: no unboosted tier / lean / parlay leg here" if k_ in kill_ else "lifted", today])
     json.dump(trows, open(getattr(a, "tune_out", None) or "tune_new.json", "w"))
@@ -2975,7 +2981,7 @@ KILL = {"short_odds": -130}   # v2.27 KILL list (approved 11/17): nothing priced
 # graded props (price band, market, side) and moves it on or off the KILL list. Guardrails: a slice is judged only with 30+
 # graded props; KILL needs a miss beyond 2 standard errors, LIFT needs the slice back AT OR ABOVE break-even (so one hot or cold week cannot flip
 # it); nothing is retuned between 25-bet marks. Every decision is a row in the 'Tune log' tab: what changed, why, before/after.
-TUNE = {"every": 25, "min_n": 30, "kill_se": 2.0, "lift_se": 0.0}
+TUNE = {"every": 25, "min_n": 30, "kill_se": 2.0, "lift_se": 0.0, "min_lines": 400, "lean": 0.52}
 TUNE_COLS = ["date", "sport", "graded_bets", "slice", "action", "n", "hit", "needed", "gap_pts", "why"]
 
 
@@ -2992,67 +2998,79 @@ def _killed(market=None, side=None, odds=None):
     return (market is not None and f"market:{market}" in ks) or (side is not None and market not in ("spread", "ml") and f"side:{side}" in ks)
 
 
-def retune(log_path, tune_path, prev_kill, today):
-    """Returns (kill keys now, rows for the Tune log). No rows = fewer than 25 newly graded bets: nothing changes."""
-    d = read_log(log_path)
-    res = d["result"].astype(str).str.upper()
-    bt = d.get("bet_type", pd.Series("straight", index=d.index)).fillna("straight")
-    g = d[res.isin(["WIN", "LOSS"])].copy()
-    g["w"] = (res[g.index] == "WIN").astype(float)
-    n_bets = int((bt[g.index] != "leg").sum())
-    last = 0
-    if tune_path and os.path.exists(tune_path):
-        for r in _values(tune_path):
-            if len(r) >= 3 and str(r[1]).upper() == SPORT:
-                try:
-                    last = max(last, int(float(r[2])))
-                except (TypeError, ValueError):
-                    pass
-    if n_bets - last < TUNE["every"]:
-        print(f"  retune: {n_bets - last} newly graded bets since the last retune (every {TUNE['every']}) -> thresholds unchanged")
-        return prev_kill, []
-    p = g[bt[g.index].isin(["straight", "leg"])].copy()
-    p["odds"] = pd.to_numeric(p["odds"], errors="coerce")
-    p = p[p["odds"].notna()]
-    p["need"] = p["odds"].map(implied_prob)
-    boosted = pd.to_numeric(p.get("boost_pct"), errors="coerce").fillna(0) > 0
-    slices = {"odds:short": p[(p["odds"] <= KILL["short_odds"]) & ~boosted]}
-    for mk, x in p.groupby("market"):
-        slices[f"market:{mk}"] = x
-    _ou = p[~p["market"].isin(["spread", "ml"])]   # v2.30: a spread / moneyline has no Over or Under side
-    for sd, x in _ou.groupby(_ou["side"].astype(str).str.title()):
-        if sd in ("Over", "Under"):
-            slices[f"side:{sd}"] = x
+def retune(log_path, tune_path, prev_kill, today, lines=None):
+    """v2.43: the KILL list is decided on GRADED LINES, not on placed bets. On 11/25 the old tuner killed every NBA Under from 37
+    bets, while 11,613 graded Unders were the BETTER side (-3.8% against -6.9% for Overs): a few dozen bets are noise,
+    thousands of lines are not. Now, for each slice (side, market), it takes the two-sided lines in the recent Shadow window
+    that VPE's own model leans to (model chance 52%+) and asks: do they hit at least as often as the FAIR price says?
+      KILL  = they hit less often than the fair price by more than 2 standard errors, on 400+ lines
+      LIFT  = a killed slice is back at or above the fair price on 400+ lines
+    The price rule (nothing at -130 or shorter without a boost) is a fixed rule and is never touched here.
+    Placed bets still get a 25-bet checkpoint row (ROI only, no decisions). Returns (kill keys now, Tune log rows)."""
     kill, rows = set(prev_kill), []
-    allg = g[bt[g.index] != "leg"]
-    st = pd.to_numeric(allg["stake_usd"], errors="coerce").fillna(pd.to_numeric(allg["units"], errors="coerce"))
-    pf = pd.to_numeric(allg["profit_units"], errors="coerce").fillna(0)
-    r25 = pf.tail(TUNE["every"]).sum() / max(st.tail(TUNE["every"]).sum(), 1e-9)
-    rows.append([today, SPORT, n_bets, "ALL BETS", "checkpoint", n_bets, "", "", "",
-                 f"last {TUNE['every']} bets ROI {r25:+.1%}; all {n_bets} bets ROI {pf.sum() / max(st.sum(), 1e-9):+.1%} (${pf.sum():+.2f})"])
-    print(f"  retune at {n_bets} graded bets: last {TUNE['every']} ROI {r25:+.1%}")
-    for key, x in sorted(slices.items()):
-        n = len(x)
-        if n < 5:
+    # 1. placed bets: information only
+    try:
+        d = read_log(log_path)
+        res = d["result"].astype(str).str.upper()
+        bt = d.get("bet_type", pd.Series("straight", index=d.index)).fillna("straight")
+        g = d[res.isin(["WIN", "LOSS"])]
+        allg = g[bt[g.index] != "leg"]
+        n_bets, last = int(len(allg)), 0
+        if tune_path and os.path.exists(tune_path):
+            for r in _values(tune_path):
+                if len(r) >= 3 and str(r[1]).upper() == SPORT and str(r[3]) == "ALL BETS":
+                    try:
+                        last = max(last, int(float(r[2])))
+                    except (TypeError, ValueError):
+                        pass
+        if n_bets - last >= TUNE["every"]:
+            st = pd.to_numeric(allg["stake_usd"], errors="coerce").fillna(pd.to_numeric(allg["units"], errors="coerce"))
+            pf = pd.to_numeric(allg["profit_units"], errors="coerce").fillna(0)
+            r25 = pf.tail(TUNE["every"]).sum() / max(st.tail(TUNE["every"]).sum(), 1e-9)
+            rows.append([today, SPORT, n_bets, "ALL BETS", "checkpoint", n_bets, "", "", "",
+                         f"last {TUNE['every']} bets ROI {r25:+.1%}; all {n_bets} bets ROI {pf.sum() / max(st.sum(), 1e-9):+.1%} (${pf.sum():+.2f}) - information only"])
+    except Exception as e_:
+        n_bets = 0
+        print(f"  retune: placed-bet checkpoint skipped ({e_})")
+    # 2. graded lines: the decisions
+    if lines is None or not len(lines):
+        print("  retune: no graded lines passed -> KILL list unchanged")
+        return kill, rows
+    two = (lines["oo"].str.match(r"^[+-]?\d+(\.0)?$") & lines["uo"].str.match(r"^[+-]?\d+(\.0)?$")).to_numpy()
+    L = lines[two]
+    parts = []
+    for sd in ("Over", "Under"):
+        pm_ = L["pm"].to_numpy() if sd == "Over" else 1 - L["pm"].to_numpy()
+        pk_ = L["pk"].to_numpy() if sd == "Over" else 1 - L["pk"].to_numpy()
+        y_ = L["over"].to_numpy() if sd == "Over" else 1 - L["over"].to_numpy()
+        m_ = pm_ >= TUNE["lean"]
+        parts.append(pd.DataFrame({"market": L["market"].to_numpy()[m_], "side": sd, "y": y_[m_], "fair": pk_[m_]}))
+    P = pd.concat(parts, ignore_index=True)
+    slices = {f"side:{sd}": x for sd, x in P.groupby("side")}
+    slices.update({f"market:{mk}": x for mk, x in P.groupby("market")})
+    print(f"  retune on {len(L)} two-sided graded lines ({len(P)} sides the model leans to): hit vs the FAIR price, per slice")
+    for key in sorted(set(slices) | {k for k in kill if k != "odds:short"}):
+        x = slices.get(key)
+        n = 0 if x is None else len(x)
+        was = key in kill
+        if n < TUNE["min_lines"]:
+            if was:
+                print(f"    {key}: only {n} lines (needs {TUNE['min_lines']}) -> stays killed for now")
             continue
-        hit, need = float(x["w"].mean()), float(x["need"].mean())
+        hit, fair = float(x["y"].mean()), float(x["fair"].mean())
         se = math.sqrt(max(hit * (1 - hit), 1e-9) / n)
-        gap, was = hit - need, key in kill
-        act = "keep"
-        if n < TUNE["min_n"]:
-            why = f"only {n} graded props (needs {TUNE['min_n']}): too early, no change"
-        elif not was and gap < -TUNE["kill_se"] * se:
-            act, why = "KILL", f"hit {hit:.1%} vs {need:.1%} needed, a {abs(gap) / se:.1f}-SE miss on {n} props"
+        gap, act = hit - fair, "keep"
+        if not was and gap < -TUNE["kill_se"] * se:
+            act, why = "KILL", f"lines the model leans to hit {hit:.1%} vs {fair:.1%} fair, a {abs(gap) / se:.1f}-SE miss on {n} graded lines"
             kill.add(key)
-        elif was and gap > -TUNE["lift_se"] * se:
-            act, why = "LIFT", f"back at or above break-even ({hit:.1%} vs {need:.1%} on {n} props)"
+        elif was and gap >= 0:
+            act, why = "LIFT", f"back at or above the fair price ({hit:.1%} vs {fair:.1%} on {n} graded lines)"
             kill.discard(key)
         else:
-            why = ("stays killed" if was else "inside the margin of error") + f" ({hit:.1%} vs {need:.1%}, {n} props)"
-        if act != "keep" or was or n >= TUNE["min_n"]:
-            rows.append([today, SPORT, n_bets, key, act, n, round(hit, 3), round(need, 3), round(100 * gap, 1), why])
+            why = ("stays killed" if was else "ok") + f" ({hit:.1%} vs {fair:.1%} fair, {n} lines)"
+        print(f"    {key:<18} {why}" + (f"  -> {act}" if act != "keep" else ""))
         if act != "keep":
-            print(f"    {act} {key}: {why}")
+            rows.append([today, SPORT, n_bets, key, act, n, round(hit, 3), round(fair, 3), round(100 * gap, 1), why + " [graded lines]"])
     return kill, rows
 
 
@@ -6713,10 +6731,16 @@ def _gw():
             _GW.update({"margin": GAME["model_w"], "total": GAME["model_w"]})
     return _GW
 
+# v2.43 (audit of 23,119 graded lines, 12/3): threes are the one market where the share of the model's lean that shows up in
+# results is below zero (-0.25) and lines it liked returned -11%. Until that changes VPE's threes chance IS the fair price.
+MARKET_ONLY = {"fg3m"}
+
+
 def _mw(market=None):
     """Model weight for this market (v2.17: each market learns its own mix, shrunk toward the shared one)."""
     mw = dict(PARLAY.get("mk_weight") or {})
     g = PARLAY["model_weight"]
+    mw.update({m_: 0.0 for m_ in MARKET_ONLY})   # v2.43: markets where the model's lean has shown no real information
     if (isinstance(market, str) and market in GAME_MK) or (isinstance(market, (pd.Series, np.ndarray)) and pd.Series(market).isin(GAME_MK).any()):
         gw_ = _gw()
         mw.update({"spread": gw_["margin"], "ml": gw_["margin"], "total": gw_["total"]})
