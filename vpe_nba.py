@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 
 SPORT = "NBA"
-VERSION = "NBA v2.41.0"
+VERSION = "NBA v2.42.0"
 
 # ==================== data ====================
 
@@ -2205,6 +2205,9 @@ def best_available(allp, exclude, n=3):
         & (d["best_dec"] >= LEAN["min_dec"] - 1e-9).to_numpy()
     d = d.assign(on_kill=~ok)
     d = d[ok] if ok.any() else d
+    if CERTAIN["on"] and "model_prob" in d:   # v2.42: lines VPE's own model is sure about first (game lines are judged on price)
+        _g = d[d["market"].isin(GAME_MK) | _certain_mask(d)]
+        d = _g if len(_g) else d
     d = d.sort_values(["leg_edge", "leg_prob"], ascending=False).drop_duplicates("game_id").head(n).copy()
     d["bet_odds"] = [decimal_to_american(x) for x in d["best_dec"]]
     return d
@@ -2498,7 +2501,7 @@ def cmd_parlay(a):
         for i_, b in enumerate(sorted(bps, key=lambda x: -x.get(_evk, -9)), 1):
             ev_ = b.get(_evk, 0.0)
             if PROFIT["on"]:
-                verdict = "SAVE IT (not +EV at fair prices: reference only)" if b.get("lean") or ev_ < 0 else ("USE IT" if ev_ >= PROFIT["use"] else "THIN: small plus, use only if the boost would expire unused")
+                verdict = "SAVE IT (not +EV at fair prices: reference only)" if b.get("lean") or ev_ < 0 else ("USE IT" if ev_ >= PROFIT["use"] and b.get("gate", True) else "THIN: small plus, use only if the boost would expire unused")
             else:
                 verdict = "USE IT" if ev_ >= 0.05 and not b.get("lean") else ("THIN: about break-even" if ev_ > -0.02 and not b.get("lean") else ("SAVE IT (not +EV: reference only)" if LEAN.get("off") else "SAVE IT / lean only"))
             print(f"  #{i_} {b['name']} at {BOOK_NAME[b['book']]}: {len(b['legs'])} legs ({b.get('n_two', 0)} on two-sided main lines) | "
@@ -4348,6 +4351,17 @@ def boost_parlay(*a, **k):
     """v2.39: the usual search first (score at a flat 5% stake, unchanged). Only when that finds nothing that is +EV does
     it look again with the score taken at the stake that fits a long build (half-Kelly). Before, a boost whose own terms
     force long odds ("4+ legs, +400 or longer") could never score above zero and was always told SAVE IT (11/22)."""
+    if CERTAIN["on"] and PROFIT["on"] and len(a[0]) and "model_prob" in a[0]:
+        # v2.42: first only legs VPE itself is sure about (plus game lines, which are chosen on price)
+        pool, col = a[0], "dec_" + a[1]
+        gp = pool[pool["market"].isin(GAME_MK) | _certain_mask(pool, col)]
+        BOOST_GATE.update(ok=True, n=int(_certain_mask(pool, col).sum()))
+        r = _boost_parlay_core(gp, *a[1:], **k) if len(gp) else None
+        if r is None and len(gp) and k.get("need_market_ev", True) and (len(a) < 9 or a[8]):
+            r = _boost_parlay_core(gp, *a[1:], **dict(k, fitted=True))
+        if r is not None:
+            return r
+        BOOST_GATE["ok"] = False
     r = _boost_parlay_core(*a, **k)
     if r is None and k.get("need_market_ev", True) and (len(a) < 9 or a[8]):
         r = _boost_parlay_core(*a, **dict(k, fitted=True))
@@ -4358,6 +4372,8 @@ def _boost_parlay_core(pool, book, boost, stake, min_legs=2, max_legs=4, min_dec
     col = "dec_" + book
     # low-vig legs first: value at market odds (no-vig chance x this book's price), not the shortest prices
     _cut = pool["market"].map(lambda m_: 1 - (PROFIT["prop_cut"] if PROFIT["on"] and m_ not in GAME_MK else 0.0))   # v2.40
+    if CERTAIN["on"] and PROFIT["on"] and "model_prob" in pool and len(pool):
+        _cut = _cut * np.where(_certain_mask(pool, col) & ~pool["market"].isin(GAME_MK), 1 + CERTAIN["credit"], 1.0)
     ranked = pool.assign(_mv=pool["market_prob"] * _cut * pool[col] * (1 + pool["market"].map(BOOST_PREF).fillna(0.0) / 6)
                          ).sort_values(["_mv", "leg_prob"], ascending=False)
     # v2.26: boosts are built from TWO-SIDED main lines (both prices recorded = real, lower hold: all two-sided sides in the
@@ -4392,7 +4408,15 @@ def _boost_parlay_core(pool, book, boost, stake, min_legs=2, max_legs=4, min_dec
                 continue
             p_model = p
             if PROFIT["on"]:   # score on the fair chance; the model only tilts it
-                p = p_mkt + PROFIT["model_w"] * (p_model - p_mkt)
+                p_sel = p_mkt
+                if CERTAIN["on"]:   # v2.42: legs VPE is sure about are scored at what they have actually returned
+                    for c in combo:
+                        try:
+                            if c["market"] not in GAME_MK and c["market"] not in CERTAIN["skip"] and CERTAIN["lo"] <= float(c["model_prob"]) < CERTAIN["hi"]:
+                                p_sel *= 1 + CERTAIN["credit"]
+                        except Exception:
+                            pass
+                p = p_sel + PROFIT["model_w"] * (p_model - p_mkt)
             # least risk for the payout: maximize long-run bankroll growth at a 5% stake (penalizes longshots)
             f_ = boost_stake_frac(p, dec_eff) if fitted else 0.05   # v2.39: fitted = second look for long builds only
             g = p * math.log(1 + f_ * (dec_eff - 1)) + (1 - p) * math.log(1 - f_)
@@ -6373,13 +6397,44 @@ BOOST_LEG = {"min_edge": None, "w": 5.0}  # v2.24 / v15.25: --boost-min-leg-edge
 #   - with no boost VPE recommends no parlay: the ~4x / ~10x builds are reference only.
 # Everything switched off stays graded in the 'Shadow builds' tab, so this can be reversed on evidence. "on": False = old way.
 PROFIT = {"on": True, "model_w": 0.25, "prop_cut": 0.015, "use": 0.05, "fee": 0.0}
+# v2.42 CERTAINTY GATE (Adrian 12/3: "focus on props VPE is more certain about, not a good price with less chance of hitting").
+# Tested on 23,119 graded two-sided sides, 10/26-12/1, in two separate periods:
+#   every line -5.4% | sides VPE's model makes under 50%: -7.8% (even the cheapest-priced of them: -6.7%)
+#   sides the model makes 55-65% and priced -130..+100: +0.1% (+0.2% and 0.0% in the two periods)
+#   model 65%+: -4.2%, and -9.7% in the newer period (when the model is that sure it is usually missing news)
+#   threes at model 55-65%: -11.1% (negative in both periods, both sides), so the old "favor threes" tilt is gone
+# So a prop leg in a boost build must be one VPE's own model makes 55-65%, priced -130..+100, and not threes. A cheap price
+# on a side VPE does not believe in is the worst leg there is. Game lines are exempt (chosen on price: the ratings have no
+# proven say). If too few lines pass to fill a boost, the build falls back to price only and can be THIN at best.
+# "credit": when CHOOSING legs, a prop that passes the gate is scored 3% better than its fair price, because graded that is
+# what those legs returned over their own fair price (+0.1% against -3.4%); without it the builder fills up on game lines,
+# which nothing says VPE is sure about. The FAIR-PRICE VALUE that is printed never includes this credit.
+CERTAIN = {"on": True, "lo": 0.55, "hi": 0.65, "min_odds": -130, "max_odds": 100, "skip": ("fg3m",), "credit": 0.03}
+BOOST_GATE = {"ok": True, "n": 0}
+
+
+def _certain_mask(pool, col=None):
+    m = pool["model_prob"].astype(float)
+    ok = (m >= CERTAIN["lo"]) & (m < CERTAIN["hi"]) & ~pool["market"].isin(CERTAIN["skip"])
+    if col is not None and col in pool:
+        ok &= (pool[col] >= american_to_decimal(CERTAIN["min_odds"]) - 1e-9) & (pool[col] <= american_to_decimal(CERTAIN["max_odds"]) + 1e-9)
+    return ok
+
+
 SHADOW_ALT = []   # what the old model-first builder would have picked for each boost (graded in 'Shadow builds', never shown as a bet)
 
 
 def _fair_leg(c):
     mp = float(c["market_prob"])
-    return mp * (1 - PROFIT["prop_cut"]) if PROFIT["on"] and c["market"] not in GAME_MK else mp
-BOOST_PREF = {"fg3m": 0.03, "pra": 0.03}  # v2.22: boost parlays lean toward VPE's best markets on close calls
+    if not PROFIT["on"] or c["market"] in GAME_MK:
+        return mp
+    try:   # v2.42: a leg that passes the certainty gate keeps the book's own fair chance (graded, those legs cost no more than that)
+        if CERTAIN["on"] and CERTAIN["lo"] <= float(c["model_prob"]) < CERTAIN["hi"] and c["market"] not in CERTAIN["skip"]:
+            return mp
+    except Exception:
+        pass
+    return mp * (1 - PROFIT["prop_cut"])
+BOOST_PREF = {"pra": 0.03}  # v2.22: boost parlays lean toward VPE's best markets on close calls
 EST_MARGIN = 0.015  # extra edge a pick needs when its market chance comes from ONE price (no main O/U to read it off):
                     # the hold on those is assumed (7%), and ~10% real hold would cost ~1.5 pts of market chance
 LOG_UNIT_USD = 1.0  # the Pick Log's unit: $1 (Summary "Unit ($)"), so logged units == stake_usd
@@ -6506,7 +6561,13 @@ def print_boost_spec(spec, allp, stake, cols, keys, used, a):
         print(f"  FAIR-PRICE VALUE: {ev_fair:+.1%} of the stake (no model opinion: fair chance {p_mkt:.1%} x boosted payout"
               + (f", after the {PROFIT['fee']:.0%} fee" if PROFIT["fee"] else "") + f") = ${ev_fair * stake:+.2f} expected on ${stake:.2f} | "
               f"legs: {_n_game} game line(s), {len(combo) - _n_game} prop(s) | "
-              + ("reference only" if lean else ("USE IT" if ev_fair >= PROFIT["use"] else "THIN: a small plus, worth using only if the boost would expire unused")))
+              + ("reference only" if lean else ("USE IT" if ev_fair >= PROFIT["use"] and (BOOST_GATE["ok"] or not CERTAIN["on"]) else "THIN: a small plus, worth using only if the boost would expire unused")))
+        if CERTAIN["on"] and not lean:
+            _gl = [c for c in combo if c["market"] not in GAME_MK]
+            print("  CERTAINTY GATE: " + (f"met. Every prop leg is one VPE's own model makes {CERTAIN['lo']:.0%}-{CERTAIN['hi']:.0%} ("
+                  + ", ".join(f"{c['player']} {float(c['model_prob']):.0%}" for c in _gl) + f"); {BOOST_GATE['n']} such lines at this book tonight."
+                  if BOOST_GATE["ok"] else f"NOT MET. Only {BOOST_GATE['n']} line(s) at this book are ones VPE is sure enough about, too few to fill this "
+                  "boost's terms, so this build is chosen on price alone and is THIN at best. Say that plainly."))
         if not lean:   # what the old model-first builder would have picked: tracked, never shown as a bet
             import contextlib, io
             PROFIT["on"] = False
@@ -6564,7 +6625,7 @@ def print_boost_spec(spec, allp, stake, cols, keys, used, a):
         keys += [(c["player"], c["market"], c["side"]) for c in combo]
     return {"name": f"BOOST {spec['label']}" + ((" (reference)" if LEAN.get("off") else " (LEAN)") if lean else ""), "target": 0, "book": bbook,
             "boost_pct": boost, "odds": decimal_to_american(dec), "take_if": decimal_to_american(tk), "hit": round(p, 4),
-            "lean": lean, "ev": round(ev, 3), "ev_fair": round(ev_fair, 3), "hit_fair": round(p_mkt, 4), "stake_usd": stake,
+            "lean": lean, "gate": bool(BOOST_GATE["ok"]), "ev": round(ev, 3), "ev_fair": round(ev_fair, 3), "hit_fair": round(p_mkt, 4), "stake_usd": stake,
             "vig": round(1 - float(np.prod([float(c["market_prob"]) * float(c["dec_" + bbook]) for c in combo])), 3),
             "n_two": int(sum(bool(c.get("two_sided")) for c in combo)),
             "legs": [[c["player"], c["market"], c["side"], float(c["line"])] for c in combo]}
