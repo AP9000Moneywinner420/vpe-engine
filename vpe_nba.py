@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 
 SPORT = "NBA"
-VERSION = "NBA v2.43.0"
+VERSION = "NBA v2.44.0"
 
 # ==================== data ====================
 
@@ -2981,6 +2981,7 @@ KILL = {"short_odds": -130}   # v2.27 KILL list (approved 11/17): nothing priced
 # graded props (price band, market, side) and moves it on or off the KILL list. Guardrails: a slice is judged only with 30+
 # graded props; KILL needs a miss beyond 2 standard errors, LIFT needs the slice back AT OR ABOVE break-even (so one hot or cold week cannot flip
 # it); nothing is retuned between 25-bet marks. Every decision is a row in the 'Tune log' tab: what changed, why, before/after.
+TIMING = {"lean": 0.04}
 TUNE = {"every": 25, "min_n": 30, "kill_se": 2.0, "lift_se": 0.0, "min_lines": 400, "lean": 0.52}
 TUNE_COLS = ["date", "sport", "graded_bets", "slice", "action", "n", "hit", "needed", "gap_pts", "why"]
 
@@ -3049,6 +3050,7 @@ def retune(log_path, tune_path, prev_kill, today, lines=None):
     slices = {f"side:{sd}": x for sd, x in P.groupby("side")}
     slices.update({f"market:{mk}": x for mk, x in P.groupby("market")})
     print(f"  retune on {len(L)} two-sided graded lines ({len(P)} sides the model leans to): hit vs the FAIR price, per slice")
+    seen_ = []
     for key in sorted(set(slices) | {k for k in kill if k != "odds:short"}):
         x = slices.get(key)
         n = 0 if x is None else len(x)
@@ -3071,6 +3073,11 @@ def retune(log_path, tune_path, prev_kill, today, lines=None):
         print(f"    {key:<18} {why}" + (f"  -> {act}" if act != "keep" else ""))
         if act != "keep":
             rows.append([today, SPORT, n_bets, key, act, n, round(hit, 3), round(fair, 3), round(100 * gap, 1), why + " [graded lines]"])
+        seen_.append(f"{key} {hit:.1%} vs {fair:.1%} fair on {n}" + (" KILLED" if key in kill else ""))
+    # v2.44: one row every time the tuner runs, so the Tune log shows what it looked at even when nothing changed (weekly
+    # review 12/7: the 12/3 line-based tuner had left no record at all).
+    rows.append([today, SPORT, n_bets, "ALL LINES", "checkpoint", len(L), "", "", "",
+                 "kill list: " + (", ".join(sorted(kill)) or "empty") + " | lines the model leans to, hit vs fair: " + ("; ".join(seen_) or "no slice has 400+ lines")])
     return kill, rows
 
 
@@ -3681,6 +3688,9 @@ def cmd_sharepdf(a):
     allp = pd.read_csv(a.all) if os.path.exists(a.all) else pd.DataFrame()
     if not len(allp):
         print("SHAREPDF: no bets_all.csv -> run check first"); return
+    if not os.path.exists("night_log.done"):   # v2.44: the day card is the run's last check, so it also checks the tracking tabs
+        print("! NIGHT LOG NOT SAVED: run `nightlog`, append each block in night_log.json to its tab, then `nightlog --done`. "
+              "Without it tonight's game-line ratings and book gaps are lost.")
     lock_from(allp)
     L = pd.read_csv(a.links) if a.links and os.path.exists(a.links) else pd.DataFrame(columns=["bet", "market", "line", "side", "book", "odds", "url"])
     if len(L):
@@ -4794,6 +4804,41 @@ def cmd_log(a):
         print(f"  ! no slip found at {a.slip}: run `check --out bets.csv` first so VPE picks can be told apart")
     print(f"\nlogged {len(rows)} rows -> {a.log} (total rows {len(new)})")
 
+def cmd_nightlog(a):
+    """v2.44: ONE list of every tracking tab this run still has to write, so none depends on a slip section being shown.
+    (Weekly review 12/7: 'Games NBA' had no rows for 16 nights and 'Book gaps' for 17, because their appends lived inside
+    slip sections that stopped being shown when straights and leans went shadow-only on 11/23.)
+    Reads the files the run already wrote, prints the table, writes night_log.json = [{tab, range, rows}]."""
+    import json
+    spec = [("Games NBA", "games_log.json", "games (run it with --hist so repeats are left out)"),
+            ("Book gaps", "bookgap_new.json", "bookgap (needs both books: props_fd.csv + props_dk.csv from the odds feed)"),
+            ("Shadow builds", "shadow_builds.json", "parlay")]
+    out, bad = [], []
+    print(f"NIGHT LOG [{VERSION}]: append each block to its tab, then rerun with --done")
+    for tab, f, src in spec:
+        if not os.path.exists(f):
+            two = os.path.exists("props_fd.csv") and os.path.exists("props_dk.csv")
+            if tab == "Book gaps" and not two:
+                print(f"  {tab:<14} skipped: only one book's lines tonight (nothing to compare)")
+            else:
+                print(f"  {tab:<14} NOT RUN: {f} is missing -> run `{src}` first, then nightlog again"); bad.append(tab)
+            continue
+        try:
+            rows = json.load(open(f))
+        except Exception as e:
+            print(f"  {tab:<14} UNREADABLE {f}: {e}"); bad.append(tab); continue
+        if rows and isinstance(rows[0], dict):
+            rows = [list(r.values()) for r in rows]
+        print(f"  {tab:<14} {len(rows):>3} row(s) from {f}" + ("" if rows else " (nothing new: append nothing)"))
+        if rows:
+            out.append({"tab": tab, "range": f"'{tab}'!A1", "rows": rows})
+    json.dump(out, open(a.out, "w"))
+    if getattr(a, "done", False):
+        open("night_log.done", "w").write(str(today_et().date()))
+        print("  marked done for tonight")
+    print(f"NIGHTLOG: {sum(len(o['rows']) for o in out)} row(s) for {len(out)} tab(s) -> {a.out}" + (f" | STILL MISSING: {', '.join(bad)}" if bad else ""))
+
+
 def cmd_shadowgrade(a):
     """v2.40: grade the 'Shadow builds' tab (rows A:L as JSON) from box scores and final scores. Prints the record by kind
     and writes [{"row": n, "values": [result, legs_hit]}] for the rows that were still blank. Report-only."""
@@ -5038,7 +5083,9 @@ def game_center(model, home, away, mkt_spread, mkt_total, lost=None):
 def fit_game_w(hist_path):
     """v2.30: learn how much say the team ratings get on game lines from the graded 'Games NBA' tab. For margin and total
     separately: the model weight (0-60%) with the smallest average miss, shrunk toward the 30% start (100 games = half trust)."""
-    out = {"margin": GAME["model_w"], "total": GAME["model_w"], "n": 0}
+    # v2.44: with no readable history the ratings get NO say (was the 30% start). On 81 graded games the book beat them at every
+    # weight above 0 and the total side hit 38%, so a run that forgets --hist must not hand them 30% by accident.
+    out = {"margin": 0.0, "total": 0.0, "n": 0}
     try:
         vals = _values(hist_path)
         d = pd.DataFrame([list(r) + [""] * (len(vals[0]) - len(r)) for r in vals[1:]], columns=vals[0])
@@ -5079,7 +5126,7 @@ def fit_game_w(hist_path):
                            round(float(np.abs(gt["model_total"] - gt["act_total"]).mean()), 2) if len(gt) else None,
                            round(float(np.abs(gt["total"] - gt["act_total"]).mean()), 2) if len(gt) else None]}
     except Exception as e:
-        print(f"  ! game-line history unreadable ({e}): using the {GAME['model_w']:.0%} start")
+        print(f"  ! game-line history unreadable ({e}): game lines are priced from the book alone (ratings get 0%)")
     return out
 
 
@@ -6586,6 +6633,24 @@ def print_boost_spec(spec, allp, stake, cols, keys, used, a):
                   + ", ".join(f"{c['player']} {float(c['model_prob']):.0%}" for c in _gl) + f"); {BOOST_GATE['n']} such lines at this book tonight."
                   if BOOST_GATE["ok"] else f"NOT MET. Only {BOOST_GATE['n']} line(s) at this book are ones VPE is sure enough about, too few to fill this "
                   "boost's terms, so this build is chosen on price alone and is THIN at best. Say that plainly."))
+        if not lean:
+            # v2.44 TIMING (report only, changes no pick). Measured 11/19-12/6: when the model leans 4+ pts to a side, the books'
+            # price later moves TOWARD that side about 6 times in 10 (58% of 1,896 leans), by ~0.7 pts of win chance on average from
+            # the first price, and none of it in the last 2 hours before tip (50%). So a leg on the model's side tends to get
+            # dearer through the day, and a leg against it tends to get cheaper. It is not a hit-rate edge.
+            try:
+                _w = [c for c in combo if float(c.get("model_prob", 0)) - float(c.get("market_prob", 0)) >= TIMING["lean"]]
+                _a = [c for c in combo if float(c.get("model_prob", 0)) - float(c.get("market_prob", 0)) <= -TIMING["lean"]]
+                if _w or _a:
+                    print("  TIMING: " + (f"{len(_w)} of {len(combo)} leg(s) sit on the side VPE's model leans to by 4+ pts ("
+                          + ", ".join(str(c["player"]) for c in _w) + "): those prices tend to get worse for the bettor as the day goes on, so place this ticket now, not near tip. " if _w else "")
+                          + (f"{len(_a)} leg(s) sit against the model's lean (" + ", ".join(str(c["player"]) for c in _a)
+                             + "): those tend to get cheaper; if it is more than ~2 hours to tip, a later re-run may show a better price. " if _a else "")
+                          + "Small effect (about 0.7 pts of win chance a leg), gone by 2 hours before tip.")
+                else:
+                    print("  TIMING: no leg has a 4+ pt model lean either way, so there is nothing to gain or lose by waiting on price.")
+            except Exception:
+                pass
         if not lean:   # what the old model-first builder would have picked: tracked, never shown as a bet
             import contextlib, io
             PROFIT["on"] = False
@@ -7091,6 +7156,7 @@ if __name__ == "__main__":
     for name in ("board", "slate", "check"):
         sub.choices[name].add_argument("--injuries", help='"Name:Out;Name:Questionable;Name:Out:PHI"')
     sub.choices["styles"].add_argument("--team"); sub.choices["styles"].add_argument("--stat")
+    nl_ = sub.add_parser("nightlog"); nl_.add_argument("--out", default="night_log.json"); nl_.add_argument("--done", action="store_true")
     sg_ = sub.add_parser("shadowgrade"); sg_.add_argument("--builds", required=True); sg_.add_argument("--out", default="shadow_builds_graded.json")
     gm_ = sub.add_parser("games"); gm_.add_argument("--date"); gm_.add_argument("--games", required=True)
     gm_.add_argument("--injuries", default=""); gm_.add_argument("--out", default="game_bets.csv")
@@ -7243,4 +7309,4 @@ if __name__ == "__main__":
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "pyarrow"], check=False)
     {"board": cmd_board, "slate": cmd_slate, "lines": cmd_lines, "check": cmd_check, "log": cmd_log,
      "grade": cmd_grade, "shadowgrade": cmd_shadowgrade, "backtest": cmd_backtest, "parlay": cmd_parlay, "slip": cmd_slip, "final": cmd_final, "sheet": cmd_sheet, "shadow": cmd_shadow, "learn": cmd_learn, "menu": cmd_menu, "sweep": cmd_sweep, "exposure": cmd_exposure, "linediff": cmd_linediff, "scoreboard": cmd_scoreboard, "newsflash": cmd_newsflash, "close": cmd_close, "status": cmd_status, "styles": cmd_styles,
-     "takeif": cmd_takeif, "frames": cmd_frames, "games": cmd_games, "bookgap": cmd_bookgap, "links": cmd_links, "sharepdf": cmd_sharepdf, "gamesgrade": cmd_gamesgrade, "sgp": cmd_sgp, "sgpbuild": cmd_sgpbuild, "vig": cmd_vig, "explain": cmd_explain, "reprice": cmd_reprice, "crosscheck": cmd_crosscheck, "fetchpages": cmd_fetchpages}[a.cmd](a)
+     "takeif": cmd_takeif, "frames": cmd_frames, "games": cmd_games, "bookgap": cmd_bookgap, "links": cmd_links, "sharepdf": cmd_sharepdf, "nightlog": cmd_nightlog, "gamesgrade": cmd_gamesgrade, "sgp": cmd_sgp, "sgpbuild": cmd_sgpbuild, "vig": cmd_vig, "explain": cmd_explain, "reprice": cmd_reprice, "crosscheck": cmd_crosscheck, "fetchpages": cmd_fetchpages}[a.cmd](a)

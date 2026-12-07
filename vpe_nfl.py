@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 SPORT = "NFL"
-VERSION = "NFL v15.36"
+VERSION = "NFL v15.37.0"
 
 # ==================== data ====================
 
@@ -2575,6 +2575,7 @@ def retune(log_path, tune_path, prev_kill, today, lines=None):
     slices = {f"side:{sd}": x for sd, x in P.groupby("side")}
     slices.update({f"market:{mk}": x for mk, x in P.groupby("market")})
     print(f"  retune on {len(L)} two-sided graded lines ({len(P)} sides the model leans to): hit vs the FAIR price, per slice")
+    seen_ = []
     for key in sorted(set(slices) | {k for k in kill if k != "odds:short"}):
         x = slices.get(key)
         n = 0 if x is None else len(x)
@@ -2597,6 +2598,10 @@ def retune(log_path, tune_path, prev_kill, today, lines=None):
         print(f"    {key:<18} {why}" + (f"  -> {act}" if act != "keep" else ""))
         if act != "keep":
             rows.append([today, SPORT, n_bets, key, act, n, round(hit, 3), round(fair, 3), round(100 * gap, 1), why + " [graded lines]"])
+        seen_.append(f"{key} {hit:.1%} vs {fair:.1%} fair on {n}" + (" KILLED" if key in kill else ""))
+    # v15.37: one row every time the tuner runs, so the Tune log shows what it looked at even when nothing changed
+    rows.append([today, SPORT, n_bets, "ALL LINES", "checkpoint", len(L), "", "", "",
+                 "kill list: " + (", ".join(sorted(kill)) or "empty") + " | lines the model leans to, hit vs fair: " + ("; ".join(seen_) or "no slice has 400+ lines")])
     return kill, rows
 
 
