@@ -4839,6 +4839,68 @@ def cmd_nightlog(a):
     print(f"NIGHTLOG: {sum(len(o['rows']) for o in out)} row(s) for {len(out)} tab(s) -> {a.out}" + (f" | STILL MISSING: {', '.join(bad)}" if bad else ""))
 
 
+def cmd_gapgrade(a):
+    """v2.44: grade the 'Book gaps' tab (rows A:M as JSON) from box scores. The tab had 63 rows and none graded, so the
+    book-gap idea could never be judged. Writes [{"row": n, "values": [result]}] for rows still blank (column M) and
+    prints the record and return per $1 by verdict group. Repeats of the same bet on the same night count once. Report-only."""
+    import json
+    j = json.load(open(a.gaps))
+    rows = j.get("values", []) if isinstance(j, dict) else j
+    out, boxes, tally, seen = [], {}, {}, set()
+    for n_, r in enumerate(rows, 1):
+        r = list(r) + [""] * (13 - len(r))
+        d_ = str(r[0]).lstrip("'")[:10]
+        if not d_[:4].isdigit():
+            continue
+        res = str(r[12]).strip().upper()
+        mk, sd = str(r[2]).strip(), str(r[3]).strip()
+        if not res and mk in MARKETS:
+            if d_ not in boxes:
+                try:
+                    bx = load_box(season_for(pd.Timestamp(d_)), max_age_hours=1)
+                    boxes[d_] = bx[bx["date"] == pd.Timestamp(d_)]
+                except Exception:
+                    boxes[d_] = pd.DataFrame()
+            bx = boxes[d_]
+            if bx.empty:
+                continue
+            try:
+                ln = float(r[4])
+            except (TypeError, ValueError):
+                continue
+            pl = str(r[1]).split(" Over ")[0].split(" Under ")[0]
+            row = bx[bx["_key"] == norm_name(pl)]
+            if row.empty or not bool(row["played"].iloc[0]):
+                res = "VOID"
+            else:
+                act = float(row[MARKETS[mk]].sum(axis=1).iloc[0])
+                res = "PUSH" if act == ln else ("WIN" if (act > ln) == (sd == "Over") else "LOSS")
+            out.append({"row": n_, "values": [res]})
+        k_ = (d_, str(r[1]), str(r[5]))
+        if res in ("WIN", "LOSS") and k_ not in seen:
+            seen.add(k_)
+            v = str(r[11])
+            grp = "TAKE" if v.startswith("TAKE") else ("WATCH" if v.startswith("WATCH") else ("HELD" if v.startswith("HELD") else "KILL price / other"))
+            try:
+                dec = american_to_decimal(float(r[6]))
+            except Exception:
+                continue
+            t = tally.setdefault(grp, [0, 0, 0.0, 0.0])
+            t[0] += 1; t[1] += res == "WIN"; t[2] += (dec - 1) if res == "WIN" else -1.0
+            try:
+                t[3] += float(r[8])
+            except Exception:
+                pass
+    json.dump(out, open(a.out, "w"))
+    print(f"BOOK GAPS: graded {len(out)} new row(s) -> {a.out} (write each row's value to column M of that row)")
+    for g_ in ("TAKE", "WATCH", "HELD", "KILL price / other"):
+        if g_ in tally:
+            n_, w_, u_, e_ = tally[g_]
+            print(f"  {g_:<20} {w_}-{n_ - w_} | hit {w_ / n_:.1%} | return per $1 {u_ / n_:+.1%} | the other books' fair chance averaged {e_ / n_:.1%}")
+    nt = sum(t[0] for t in tally.values())
+    print(f"  {nt} different graded gaps. Judge TAKE only at 50+ graded TAKE rows; under that it is noise.")
+
+
 def cmd_shadowgrade(a):
     """v2.40: grade the 'Shadow builds' tab (rows A:L as JSON) from box scores and final scores. Prints the record by kind
     and writes [{"row": n, "values": [result, legs_hit]}] for the rows that were still blank. Report-only."""
@@ -7157,6 +7219,7 @@ if __name__ == "__main__":
         sub.choices[name].add_argument("--injuries", help='"Name:Out;Name:Questionable;Name:Out:PHI"')
     sub.choices["styles"].add_argument("--team"); sub.choices["styles"].add_argument("--stat")
     nl_ = sub.add_parser("nightlog"); nl_.add_argument("--out", default="night_log.json"); nl_.add_argument("--done", action="store_true")
+    gg2_ = sub.add_parser("gapgrade"); gg2_.add_argument("--gaps", required=True); gg2_.add_argument("--out", default="gaps_graded.json")
     sg_ = sub.add_parser("shadowgrade"); sg_.add_argument("--builds", required=True); sg_.add_argument("--out", default="shadow_builds_graded.json")
     gm_ = sub.add_parser("games"); gm_.add_argument("--date"); gm_.add_argument("--games", required=True)
     gm_.add_argument("--injuries", default=""); gm_.add_argument("--out", default="game_bets.csv")
@@ -7309,4 +7372,4 @@ if __name__ == "__main__":
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--break-system-packages", "pyarrow"], check=False)
     {"board": cmd_board, "slate": cmd_slate, "lines": cmd_lines, "check": cmd_check, "log": cmd_log,
      "grade": cmd_grade, "shadowgrade": cmd_shadowgrade, "backtest": cmd_backtest, "parlay": cmd_parlay, "slip": cmd_slip, "final": cmd_final, "sheet": cmd_sheet, "shadow": cmd_shadow, "learn": cmd_learn, "menu": cmd_menu, "sweep": cmd_sweep, "exposure": cmd_exposure, "linediff": cmd_linediff, "scoreboard": cmd_scoreboard, "newsflash": cmd_newsflash, "close": cmd_close, "status": cmd_status, "styles": cmd_styles,
-     "takeif": cmd_takeif, "frames": cmd_frames, "games": cmd_games, "bookgap": cmd_bookgap, "links": cmd_links, "sharepdf": cmd_sharepdf, "nightlog": cmd_nightlog, "gamesgrade": cmd_gamesgrade, "sgp": cmd_sgp, "sgpbuild": cmd_sgpbuild, "vig": cmd_vig, "explain": cmd_explain, "reprice": cmd_reprice, "crosscheck": cmd_crosscheck, "fetchpages": cmd_fetchpages}[a.cmd](a)
+     "takeif": cmd_takeif, "frames": cmd_frames, "games": cmd_games, "bookgap": cmd_bookgap, "links": cmd_links, "sharepdf": cmd_sharepdf, "nightlog": cmd_nightlog, "gapgrade": cmd_gapgrade, "gamesgrade": cmd_gamesgrade, "sgp": cmd_sgp, "sgpbuild": cmd_sgpbuild, "vig": cmd_vig, "explain": cmd_explain, "reprice": cmd_reprice, "crosscheck": cmd_crosscheck, "fetchpages": cmd_fetchpages}[a.cmd](a)
