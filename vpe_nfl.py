@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 SPORT = "NFL"
-VERSION = "NFL v15.37.0"
+VERSION = "NFL v15.38.0"
 
 # ==================== data ====================
 
@@ -2980,6 +2980,62 @@ SGP_N = 40000
 SGP_MIN = {"pass_yds": 150, "pass_tds": 0.8, "pass_att": 22, "pass_comp": 14, "pass_int": 0.0, "rush_yds": 25, "rush_att": 7,
            "rec_yds": 25, "receptions": 2.5, "rush_rec_yds": 35, "anytime_td": 0.2}
 _SGP_CORR = {}
+# v15.38 (research desk 12/8, re-measured in the upgrade chat on 2020-2026): a QB's passing moves with his top two targets more
+# than with the rest of his pass catchers (passing yards x receiving yards 0.40 vs 0.28, ~6 SE, same sign in all 6 full seasons;
+# the one-number-per-position table says 0.34). Top target vs 2nd is not a real difference (0.42 vs 0.38). So QB x receiver
+# pairs get a second table split by ROLE = top-two on his team in targets so far that season, measured on 5 seasons.
+_SGP_ROLE = {}            # (normalised name, team) -> "top2" / "rest", this season
+SGP_ROLE_SEASONS = 5
+QB_PASS_MK = ("pass_yds", "pass_tds", "pass_att", "pass_comp")
+REC_MK = ("rec_yds", "receptions", "rush_rec_yds", "anytime_td")
+
+
+def _sgp_roles(season):
+    """Fills _SGP_CORR[("teammate_role", role, "QB", qb_market, pos, rec_market)] and _SGP_ROLE. Never raises."""
+    try:
+        zz = []
+        for s_ in range(season - SGP_ROLE_SEASONS + 1, season + 1):
+            try:
+                d = load_stats(s_, max_age_hours=6 if s_ == season else 24 * 60)
+            except Exception:
+                continue
+            d = d[d["position"].isin(["QB", "RB", "FB", "WR", "TE"])].copy()
+            t = d[d["position"] != "QB"][["player_id", "player_display_name", "team", "week", "targets"]].fillna({"targets": 0}).sort_values("week")
+            t["cum"] = t.groupby(["player_id", "team"])["targets"].cumsum() - t["targets"]       # targets BEFORE that week
+            t["rk"] = t.groupby(["team", "week"])["cum"].rank(ascending=False, method="first")
+            if s_ == season and len(t):                                                         # where each receiver stands now
+                now = t.groupby(["player_id", "player_display_name", "team"], as_index=False)["targets"].sum()
+                last = t.sort_values("week").groupby("player_id")["team"].last()
+                now = now[now["team"] == now["player_id"].map(last)]
+                now["rk"] = now.groupby("team")["targets"].rank(ascending=False, method="first")
+                for _, r in now.iterrows():
+                    _SGP_ROLE[(norm_name(r["player_display_name"]), r["team"])] = "top2" if r["rk"] <= 2 else "rest"
+            def z(m, pos):
+                x = d[d["position"].isin(pos)][["player_id", "position", "week", "team"]].copy()
+                x["v"] = d.loc[x.index, MARKETS[m]["cols"]].fillna(0).sum(axis=1)
+                g = x.groupby("player_id")["v"]
+                x["mu"], x["sd"], x["n"] = g.transform("mean"), g.transform("std"), g.transform("size")
+                x = x[(x["n"] >= 5) & (x["sd"] > 0) & (x["mu"] >= SGP_MIN.get(m, 0))]
+                x["z"] = ((x["v"] - x["mu"]) / x["sd"]).clip(-3, 3); x["m"] = m
+                return x
+            for mq in QB_PASS_MK:
+                q = z(mq, ["QB"])
+                for mr in REC_MK:
+                    r = z(mr, ["WR", "TE"]).merge(t[["player_id", "team", "week", "rk"]], on=["player_id", "team", "week"])
+                    j = q.merge(r, on=["team", "week"], suffixes=("_q", "_r"))
+                    j = j[j["week"] >= 3]
+                    j["role"] = np.where(j["rk"] <= 2, "top2", "rest")
+                    zz.append(j[["m_q", "m_r", "position_r", "role", "z_q", "z_r"]])
+        if not zz:
+            return
+        J = pd.concat(zz, ignore_index=True)
+        for (mq, mr, pos, role), g in J.groupby(["m_q", "m_r", "position_r", "role"]):
+            n = len(g)
+            if n >= 200:
+                rho = float(np.corrcoef(g["z_q"], g["z_r"])[0, 1])
+                _SGP_CORR[("teammate_role", role, "QB", mq, pos, mr)] = (rho * n / (n + 150), n)
+    except Exception as e:
+        print(f"  ! receiver-role split not available ({e}): using the one-number-per-position table")
 
 
 def sgp_corr_table(season):
@@ -3020,6 +3076,7 @@ def sgp_corr_table(season):
     tally(j[j["player_id_a"] != j["player_id_b"]], "teammate")
     j = a.merge(b, left_on=["season_a", "week_a", "team_a"], right_on=["season_b", "week_b", "opponent_team_b"])
     tally(j, "opponent")
+    _sgp_roles(season)
     return _SGP_CORR
 
 
@@ -3032,7 +3089,16 @@ def sgp_rho(tab, la, lb):
         rel = "opponent"
     if rel == "same" and la["market"] == lb["market"]:
         return 0.95, 9999
-    r = tab.get((rel, la["pos"], la["market"], lb["pos"], lb["market"])) or tab.get((rel, lb["pos"], lb["market"], la["pos"], la["market"]))
+    r = None
+    if rel == "teammate":                                   # v15.38: QB passing x his receiver, by the receiver's role
+        for q_, c_ in ((la, lb), (lb, la)):
+            if q_["pos"] == "QB" and q_["market"] in QB_PASS_MK and c_["pos"] in ("WR", "TE") and c_["market"] in REC_MK:
+                role = _SGP_ROLE.get((norm_name(c_["player"]), c_["team"]))
+                r = tab.get(("teammate_role", role, "QB", q_["market"], c_["pos"], c_["market"])) if role else None
+                if r is not None:
+                    c_["role"] = role
+    if r is None:
+        r = tab.get((rel, la["pos"], la["market"], lb["pos"], lb["market"])) or tab.get((rel, lb["pos"], lb["market"], la["pos"], la["market"]))
     if r is None:
         return 0.0, 0
     sgn = (1 if la["side"] == "Over" else -1) * (1 if lb["side"] == "Over" else -1)
@@ -3108,6 +3174,10 @@ def cmd_sgp(a):
         for la, lb, rho, cnt in notes:
             print(f"  {la}  +  {lb}: " + ("no data for this pair (treated as unrelated)" if not cnt else
                   f"{'move together' if rho > 0.05 else ('pull apart' if rho < -0.05 else 'about unrelated')} ({rho:+.2f}, {cnt:,} player-games)"))
+    for l in legs:
+        if l.get("role"):
+            print(f"  role: {l['player']} is " + ("one of his team's top two targets this season: his numbers move with his QB's more than a depth receiver's do"
+                  if l["role"] == "top2" else "outside his team's top two targets this season: his numbers move with his QB's less than a top target's do"))
     for l in legs:
         print(f"  {l['label']:46s} fair chance {l['fair']:.1%} -> used {l['p']:.1%}")
     price = float(str(a.price).replace("+", ""))
