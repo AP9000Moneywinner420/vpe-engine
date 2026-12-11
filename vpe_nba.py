@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 
 SPORT = "NBA"
-VERSION = "NBA v2.44.0"
+VERSION = "NBA v2.45.0"
 
 # ==================== data ====================
 
@@ -1243,7 +1243,7 @@ def evaluate(props, proj, injuries, cfg):
                          "style_f": round(float(np.prod([p["af_" + c] for c in MARKETS[mk] if "af_" + c in p])), 3),
                          "env": round(float(p.get("env", 1.0)), 3), "limited": bool(p.get("limited", False)),
                          "returning": bool(p.get("returning", False)),
-                         "role_risk": rr_[0], "role_why": rr_[1], "x": xj, "mkt_est": fair_how == "1way"})
+                         "role_risk": rr_[0], "role_why": rr_[1], "x": xj, "mkt_est": fair_how == "1way", "fair_how": fair_how})
     ev = pd.DataFrame(rows)
     if len(ev):
         ev["market_gap"] = (ev["model_prob"] - ev["market_prob"]).abs().round(3)
@@ -6523,7 +6523,7 @@ BOOST_LEG = {"min_edge": None, "w": 5.0}  # v2.24 / v15.25: --boost-min-leg-edge
 #   - the verdict (USE IT / THIN / SAVE IT) comes from the fair-price value after any fee, never from the model alone;
 #   - with no boost VPE recommends no parlay: the ~4x / ~10x builds are reference only.
 # Everything switched off stays graded in the 'Shadow builds' tab, so this can be reversed on evidence. "on": False = old way.
-PROFIT = {"on": True, "model_w": 0.25, "prop_cut": 0.015, "use": 0.05, "fee": 0.0}
+PROFIT = {"on": True, "model_w": 0.25, "prop_cut": 0.015, "use": 0.05, "fee": 0.0, "fav_fair": True}
 # v2.42 CERTAINTY GATE (Adrian 12/3: "focus on props VPE is more certain about, not a good price with less chance of hitting").
 # Tested on 23,119 graded two-sided sides, 10/26-12/1, in two separate periods:
 #   every line -5.4% | sides VPE's model makes under 50%: -7.8% (even the cheapest-priced of them: -6.7%)
@@ -6551,10 +6551,37 @@ def _certain_mask(pool, col=None):
 SHADOW_ALT = []   # what the old model-first builder would have picked for each boost (graded in 'Shadow builds', never shown as a bet)
 
 
+def fav_fair(mp, hold=0.058):
+    """v2.45: favourite-weighted fair chance for a two-sided prop. Splitting the book's cut evenly (what market_prob does)
+    gives the longshot side too much: graded, the favoured side of a lopsided line hits MORE than its even-split fair
+    chance and the gap grows with how lopsided it is (favoured 55-58%: +0.7 pts; 58-62%: +1.0; 62-68%: +2.6; research desk
+    12/11 on 714 lines at 62%+: +4.8 pts, 3.0 SE, longshot side -18.5% per $1). The power method (raise both prices'
+    chances to the same power so they sum to 1) tracks it: 56.4% -> 56.9%, 59.8% -> 60.6%, 64.2% -> 65.3%; a near-even
+    line does not move (51.9% -> 52.0%). Used only for the boost builder's fair-price value; market_prob, the Shadow tab
+    and the learned mix are untouched."""
+    try:
+        mp = float(mp)
+        if not (0.02 < mp < 0.98) or abs(mp - 0.5) < 0.02:
+            return mp
+        qo, qu = mp * (1 + hold), (1 - mp) * (1 + hold)
+        lo, hi = 1.0, 3.0
+        for _ in range(40):
+            k = (lo + hi) / 2
+            if qo ** k + qu ** k > 1:
+                lo = k
+            else:
+                hi = k
+        return float(qo ** k)
+    except Exception:
+        return float(mp)
+
+
 def _fair_leg(c):
     mp = float(c["market_prob"])
     if not PROFIT["on"] or c["market"] in GAME_MK:
         return mp
+    if PROFIT.get("fav_fair", True) and str(c.get("fair_how", "")) == "2way":
+        mp = fav_fair(mp)
     try:   # v2.42: a leg that passes the certainty gate keeps the book's own fair chance (graded, those legs cost no more than that)
         if CERTAIN["on"] and CERTAIN["lo"] <= float(c["model_prob"]) < CERTAIN["hi"] and c["market"] not in CERTAIN["skip"]:
             return mp
