@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 SPORT = "NFL"
-VERSION = "NFL v15.38.0"
+VERSION = "NFL v15.39.0"
 
 # ==================== data ====================
 
@@ -2990,6 +2990,66 @@ QB_PASS_MK = ("pass_yds", "pass_tds", "pass_att", "pass_comp")
 REC_MK = ("rec_yds", "receptions", "rush_rec_yds", "anytime_td")
 
 
+SGP_GAME_MK = {"spread": "cover", "cover": "cover", "ats": "cover", "ml": "win", "moneyline": "win", "win": "win",
+               "total": "total", "game total": "total", "total points": "total"}
+
+
+def _sgp_game_links(season):
+    """v15.39 (research desk 12/14, re-measured here): how a player's numbers move with his own team's game result, so a
+    same-game ticket can mix a spread, moneyline or total leg with player legs. Fills
+      _SGP_CORR[("game", pos, market, "cover" | "win" | "total")]  (player vs HIS team covering / winning / the game total)
+      _SGP_CORR[("gg", a, b)]                                      (two game legs, same team's point of view)
+    from 5 seasons of box scores against the closing spread and total. Never raises."""
+    try:
+        g = load_games()
+        g = g[(g["game_type"] == "REG") & g["result"].notna() & g["spread_line"].notna() & g["total_line"].notna()]
+        tg = []
+        for side, sgn in (("home_team", 1), ("away_team", -1)):
+            x = g[["season", "week", side, "result", "spread_line", "total", "total_line"]].rename(columns={side: "team"})
+            x["win"] = sgn * x["result"]
+            x["cover"] = sgn * (x["result"] - x["spread_line"])        # spread_line > 0 = home favoured
+            x["tot"] = x["total"] - x["total_line"]
+            tg.append(x[["season", "week", "team", "win", "cover", "tot"]])
+        tg = pd.concat(tg, ignore_index=True)
+        tg = tg[(tg["season"] > season - SGP_ROLE_SEASONS) & (tg["season"] <= season)]
+        for c in ("win", "cover", "tot"):
+            tg[c] = (tg[c] / tg[c].std()).clip(-3, 3)
+        for a_, b_ in (("cover", "tot"), ("win", "tot"), ("win", "cover")):
+            n = len(tg)
+            if n >= 200:
+                _SGP_CORR[("gg", a_.replace("tot", "total"), b_.replace("tot", "total"))] = (float(np.corrcoef(tg[a_], tg[b_])[0, 1]) * n / (n + 150), n)
+        zz = []
+        for s_ in range(season - SGP_ROLE_SEASONS + 1, season + 1):
+            try:
+                d = load_stats(s_, max_age_hours=6 if s_ == season else 24 * 60)
+            except Exception:
+                continue
+            d = d[d["position"].isin(["QB", "RB", "FB", "WR", "TE"])].copy()
+            d["pos"] = d["position"].replace({"FB": "RB"})
+            for m, spec in MARKETS.items():
+                if m not in SGP_MIN:
+                    continue
+                x = d[["player_id", "pos", "week", "team"]].copy()
+                x["v"] = d[spec["cols"]].fillna(0).sum(axis=1)
+                gp = x.groupby("player_id")["v"]
+                x["mu"], x["sd"], x["n"] = gp.transform("mean"), gp.transform("std"), gp.transform("size")
+                x = x[(x["n"] >= 5) & (x["sd"] > 0) & (x["mu"] >= SGP_MIN[m])]
+                x["z"] = ((x["v"] - x["mu"]) / x["sd"]).clip(-3, 3)
+                x["m"], x["season"] = m, s_
+                zz.append(x[["season", "week", "team", "pos", "m", "z"]])
+        if not zz:
+            return
+        J = pd.concat(zz, ignore_index=True).merge(tg, on=["season", "week", "team"])
+        for (pos, m), q in J.groupby(["pos", "m"]):
+            n = len(q)
+            if n < 200:
+                continue
+            for c, name in (("cover", "cover"), ("win", "win"), ("tot", "total")):
+                _SGP_CORR[("game", pos, m, name)] = (float(np.corrcoef(q["z"], q[c])[0, 1]) * n / (n + 150), n)
+    except Exception as e:
+        print(f"  ! game-line links not available ({e}): a game leg is treated as unrelated to the player legs")
+
+
 def _sgp_roles(season):
     """Fills _SGP_CORR[("teammate_role", role, "QB", qb_market, pos, rec_market)] and _SGP_ROLE. Never raises."""
     try:
@@ -3077,10 +3137,33 @@ def sgp_corr_table(season):
     j = a.merge(b, left_on=["season_a", "week_a", "team_a"], right_on=["season_b", "week_b", "opponent_team_b"])
     tally(j, "opponent")
     _sgp_roles(season)
+    _sgp_game_links(season)
     return _SGP_CORR
 
 
 def sgp_rho(tab, la, lb):
+    ga, gb = la["pos"] == "GAME", lb["pos"] == "GAME"
+    if ga or gb:                                            # v15.39: a spread / moneyline / total leg in the ticket
+        def tsign(l, ref_team):                             # +1 when the leg is good news for ref_team (or the Over), else -1
+            if l["market"] == "total":
+                return 1 if l["side"] == "Over" else -1
+            return 1 if l["team"] == ref_team else -1
+        if ga and gb:
+            if la["market"] == lb["market"]:
+                same = la["market"] == "total" and la["side"] == lb["side"] or la["market"] != "total" and la["team"] == lb["team"]
+                return (0.95 if same else -0.9), 9999
+            r = tab.get(("gg", la["market"], lb["market"])) or tab.get(("gg", lb["market"], la["market"]))
+            if r is None:
+                return 0.0, 0
+            ref = la["team"] if la["market"] != "total" else lb["team"]
+            if "total" in (la["market"], lb["market"]):     # total vs a team leg: tiny link, sign from the team leg's side of the table
+                return max(-0.9, min(0.9, r[0] * tsign(la, ref) * tsign(lb, ref))), r[1]
+            return max(-0.9, min(0.9, r[0] * tsign(la, ref) * tsign(lb, ref))), r[1]
+        g_, p_ = (la, lb) if ga else (lb, la)
+        r = tab.get(("game", p_["pos"], p_["market"], g_["market"]))
+        if r is None:
+            return 0.0, 0
+        return max(-0.9, min(0.9, r[0] * tsign(g_, p_["team"]) * (1 if p_["side"] == "Over" else -1))), r[1]
     if la["player"] == lb["player"]:
         rel = "same"
     elif la["team"] == lb["team"]:
@@ -3151,6 +3234,37 @@ def cmd_sgp(a):
     legs = []
     for s_ in a.leg:
         t = [x.strip() for x in s_.split(";")]
+        if t[1].lower() in SGP_GAME_MK:                    # v15.39 game leg: "KC;spread;-3.5;-110/-110", "KC;ml;-150/+130", "KC;total;Over;44.5;-110/-110"
+            gm = SGP_GAME_MK[t[1].lower()]
+            tm = t[0].upper().split("@")[-1]
+            rest = t[2:]
+            gsd = "Over"
+            if gm == "total":
+                if not rest or rest[0].title() not in ("Over", "Under"):
+                    sys.exit('SGP: a total leg is written "TEAM;total;Over;44.5;-110/-110" (either team in the game; both prices if shown).')
+                gsd = rest[0].title(); rest = rest[1:]
+            elif rest and rest[0].title() in ("Over", "Cover", "Covers", "Win", "Yes"):
+                rest = rest[1:]
+            def _isp(x):
+                try:
+                    return "/" in x or abs(float(x.replace("+", ""))) >= 100
+                except ValueError:
+                    return False
+            px = [x for x in rest if _isp(x)]
+            nums = [x for x in rest if x not in px]
+            gln = float(nums[0]) if nums else 0.0
+            if not px:
+                sys.exit(f"SGP: the {t[1]} leg for {tm} needs its price to get a fair chance, e.g. \"{tm};{t[1]};{'Over;44.5' if gm == 'total' else ('-3.5' if gm == 'cover' else '')};-110/-110\" (this side first; add the other side after a slash when the app shows it).".replace(";;", ";"))
+            pr = [float(x.replace("+", "")) for x in px[0].split("/")]
+            gfair = no_vig(pr[0], pr[1])[0] if len(pr) > 1 else implied_prob(pr[0]) / 1.045
+            gr = d[(d["team"] == tm) | (d["opp"] == tm)]
+            if gr.empty:
+                sys.exit(f"SGP: no scored player line from {tm}'s game, so VPE can't tell which game this is. Add at least one player leg from that game.")
+            lab = (f"{gr['game_id'].iloc[0].split('_', 2)[-1].replace('_', ' @ ')} {gsd} {gln:g} points" if gm == "total"
+                   else (f"{tm} {gln:+g} (covers)" if gm == "cover" else f"{tm} to win"))
+            legs.append({"player": lab, "team": tm, "opp": None, "pos": "GAME", "market": gm, "side": gsd, "line": gln,
+                         "game_id": gr["game_id"].iloc[0], "p": gfair, "fair": gfair, "label": lab, "one_price": len(pr) == 1})
+            continue
         mk, sd, ln = canon_market(t[1]), t[2].title(), float(t[3])
         sd = "Over" if sd in ("Yes", "Over") else "Under"
         r = d[(d["_k"] == norm_name(t[0])) & (d["market"] == mk) & (d["side"] == sd) & ((d["line"] - ln).abs() < 0.01)]
@@ -3179,7 +3293,11 @@ def cmd_sgp(a):
             print(f"  role: {l['player']} is " + ("one of his team's top two targets this season: his numbers move with his QB's more than a depth receiver's do"
                   if l["role"] == "top2" else "outside his team's top two targets this season: his numbers move with his QB's less than a top target's do"))
     for l in legs:
-        print(f"  {l['label']:46s} fair chance {l['fair']:.1%} -> used {l['p']:.1%}")
+        print(f"  {l['label']:46s} fair chance {l['fair']:.1%} -> used {l['p']:.1%}"
+              + (" (game line: the book's own price with its cut taken out" + (", estimated from one price" if l.get("one_price") else "") + "; VPE has no opinion on it)" if l["pos"] == "GAME" else ""))
+    if any(l["pos"] == "GAME" for l in legs):
+        print("  GAME LEGS: links measured on 5 seasons against the closing spread and total (a running back's yards rise when his team covers; "
+              "a QB's passing yards rise with the game total; his attempts FALL when his team covers).")
     price = float(str(a.price).replace("+", ""))
     val = _sgp_value(joint, price, a.boost, a.fee)
     tk = _sgp_take_if(joint, a.boost, a.fee, PROFIT["use"]); tk0 = _sgp_take_if(joint, a.boost, a.fee, 0.0)
