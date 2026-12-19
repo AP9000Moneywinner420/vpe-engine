@@ -25,7 +25,7 @@ import urllib.error
 import urllib.request
 
 SPORT = "NBA"
-VERSION = "NBA v2.45.0"
+VERSION = "NBA v2.46.0"
 
 # ==================== data ====================
 
@@ -2441,6 +2441,8 @@ def cmd_parlay(a):
             bps.append(r_)
             built.append(r_)
             used += [l[0] for l in r_["legs"]]
+    if getattr(a, "menu", False):
+        print_menu(allp, a)
     bp = next((b for b in bps if not b.get("lean")), bps[0] if bps else None)
     excl = [x for x in (a.exclude or "").split(";") if x.strip()]
     lean_keys = [tuple(l[:3]) for b in bps if b.get("lean") for l in b["legs"]]
@@ -6654,6 +6656,59 @@ def boost_spec_from_args(a):
             "given": any(v for v in rules.values()), **rules}
 
 
+def print_menu(allp, a):
+    """v2.46 BOOST MENU (Adrian 12/19: 'find the best builds without boosts, then match them to whatever boost I have').
+    VPE cannot see which boosts his account has, so instead of guessing it prints tonight's cheapest ticket of each size at
+    each book (1 to 4 legs, fair-price scoring, every standing rule) and the SMALLEST boost that makes it worth using.
+    He looks at the boost he has and takes the matching row. Without a boost every row is a small expected loss.
+    Writes menu.json. Report-only: it changes no other output."""
+    import contextlib, io, json
+    excl = [x for x in (getattr(a, "exclude", None) or "").split(";") if x.strip()]
+    rows = []
+    for bbook in ("fanduel", "draftkings"):
+        try:
+            pool = parlay_pool(allp, excl, min_edge=-0.03, min_prob=0.5)
+        except Exception:
+            continue
+        if not len(pool) or ("dec_" + bbook) not in pool:
+            continue
+        for n in (1, 2, 3, 4):
+            if pool["game_id"].astype(str).nunique() < n:
+                continue
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    r = boost_parlay(pool, bbook, 50.0 if n == 1 else 30.0, 1.0, n, n, 1.0, None, need_market_ev=False)
+            except Exception:
+                r = None
+            if not r:
+                continue
+            combo, dec = r[5], float(r[3])
+            fair = float(np.prod([_fair_leg(c) for c in combo]))
+            if dec <= 1.0 or fair <= 0:
+                continue
+            need = lambda v: max(0.0, ((1 + v) / fair - 1) / (dec - 1) - 1)        # boost that gives value v
+            gate = all(c["market"] in GAME_MK or (c["market"] not in CERTAIN["skip"] and CERTAIN["lo"] <= float(c["model_prob"]) < CERTAIN["hi"])
+                       for c in combo)
+            rows.append({"book": BOOK_NAME.get(bbook, bbook), "legs": n, "odds": decimal_to_american(dec), "fair_hit": round(fair, 4),
+                         "no_boost_value": round(fair * dec - 1, 4), "boost_even": round(100 * need(0.0), 1),
+                         "boost_use": round(100 * need(PROFIT["use"]), 1), "gate": bool(gate),
+                         "ticket": " | ".join(f"{c['player']} {c['side']} {float(c['line']):g} {c['market']} ({decimal_to_american(float(c['dec_' + bbook])):+d})" for c in combo)})
+    print("\n=== BOOST MENU (v2.46): tonight's cheapest ticket of each size, and the smallest boost that makes it worth using ===")
+    if not rows:
+        print("  nothing to list tonight (too few games or lines)")
+    for r in rows:
+        print(f"  {r['book']:<10} {r['legs']} leg(s) {r['odds']:+5d} | hits about {r['fair_hit']:.0%} | no boost {r['no_boost_value']:+.1%} | "
+              f"break-even with a {r['boost_even']:.0f}% boost | USE IT with {r['boost_use']:.0f}% or more"
+              + ("" if r["gate"] else " | certainty gate NOT met") + f"\n      {r['ticket']}")
+    if rows:
+        print("  How to read it: find the row for the boost you have (book and number of legs). If your boost is at least the USE IT number, "
+              "that ticket is worth playing at these prices or better. A boost with its own terms (minimum odds, props only) still needs its own build.")
+    try:
+        json.dump(rows, open("menu.json", "w"))
+    except Exception:
+        pass
+
+
 def print_boost_spec(spec, allp, stake, cols, keys, used, a):
     """One boost -> its own parlay at its book, never reusing a leg (player) another boost already took."""
     boost, bbook = spec["pct"], spec["book"]
@@ -7300,6 +7355,7 @@ if __name__ == "__main__":
     sub.choices["parlay"].add_argument("--slip-out", default="slip.csv")
     sub.choices["parlay"].add_argument("--parlays-out", default="vpe_parlays.json")
     sub.choices["parlay"].add_argument("--boost", type=float, help="profit boost %% (gets its own BOOST parlay)")
+    sub.choices["parlay"].add_argument("--menu", action="store_true", help="also print the BOOST MENU: cheapest ticket of each size and the boost it needs")
     sub.choices["parlay"].add_argument("--boosts", help='several boosts in one run, e.g. "fd30:3leg:+100:win25,fd25,dk30"')
     sub.choices["parlay"].add_argument("--fee", type=float, default=0.0, help="v2.40: add-on fee as %% of the stake (Bet Protect+ / Early Exit+ = 3)")
     sub.choices["parlay"].add_argument("--boost-book", default="draftkings", help="draftkings|fanduel (where the boost is)")
