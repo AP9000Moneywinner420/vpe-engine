@@ -18,7 +18,7 @@ import time
 import urllib.request
 
 SPORT = "NFL"
-VERSION = "NFL v15.39.0"
+VERSION = "NFL v15.40.0"
 
 # ==================== data ====================
 
@@ -1987,6 +1987,8 @@ def cmd_parlay(a):
             bps.append(r_)
             built.append(r_)
             used += [l[0] for l in r_["legs"]]
+    if getattr(a, "menu", False):
+        print_menu(allp, a)
     bp = next((b for b in bps if not b.get("lean")), bps[0] if bps else None)
     excl = [x for x in (a.exclude or "").split(";") if x.strip()]
     lean_keys = [tuple(l[:3]) for b in bps if b.get("lean") for l in b["legs"]]
@@ -4783,6 +4785,107 @@ def boost_spec_from_args(a):
             "given": any(v for v in rules.values()), **rules}
 
 
+def print_menu(allp, a):
+    """v15.40 BOOST MENU (Adrian 12/19, with NBA v2.46): VPE cannot see which boosts his account has, so it prints this
+    week's cheapest ticket of each size at each book (1 to 4 legs, one leg per game, fair-price scoring, every standing
+    rule) and the SMALLEST boost that makes it worth using; then, for each game, the best same-game build and the app price
+    it needs at the usual boost sizes. He matches his boost to a row. Without a boost every row is a small expected loss.
+    Writes menu.json. Report-only."""
+    import contextlib, io, json
+    excl = [x for x in (getattr(a, "exclude", None) or "").split(";") if x.strip()]
+    rows = []
+    for bbook in ("fanduel", "draftkings"):
+        try:
+            pool = parlay_pool(allp, excl, min_edge=-0.03, min_prob=0.5)
+        except Exception:
+            continue
+        if len(pool):
+            pool = pool[pool["market"] != "pass_int"]        # standing rule: no interception props unless he asks
+        if not len(pool) or ("dec_" + bbook) not in pool:
+            continue
+        for n in (1, 2, 3, 4):
+            if pool["game_id"].astype(str).nunique() < n:
+                continue
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    r = boost_parlay(pool, bbook, 50.0 if n == 1 else 30.0, 1.0, n, n, 1.0, None, need_market_ev=False)
+            except Exception:
+                r = None
+            if not r:
+                continue
+            combo, dec = r[5], float(r[3])
+            fair = float(np.prod([_fair_leg(c) for c in combo]))
+            if dec <= 1.0 or fair <= 0:
+                continue
+            need = lambda v: max(0.0, ((1 + v) / fair - 1) / (dec - 1) - 1)
+            rows.append({"kind": "cross-game", "book": BOOK_NAME.get(bbook, bbook), "legs": n, "odds": decimal_to_american(dec), "fair_hit": round(fair, 4),
+                         "no_boost_value": round(fair * dec - 1, 4), "boost_even": round(100 * need(0.0), 1), "boost_use": round(100 * need(PROFIT["use"]), 1),
+                         "ticket": " | ".join(f"{c['player']} {c['side']} {float(c['line']):g} {c['market']} ({decimal_to_american(float(c['dec_' + bbook])):+d})" for c in combo)})
+    print("\n=== BOOST MENU (v15.40): the cheapest ticket of each size, and the smallest boost that makes it worth using ===")
+    print("  ONE LEG PER GAME (a normal parlay boost):")
+    if not rows:
+        print("    nothing to list (too few games or lines)")
+    for r in rows:
+        print(f"    {r['book']:<10} {r['legs']} leg(s) {r['odds']:+5d} | hits about {r['fair_hit']:.0%} | no boost {r['no_boost_value']:+.1%} | "
+              f"break-even with a {r['boost_even']:.0f}% boost | USE IT with {r['boost_use']:.0f}% or more\n        {r['ticket']}")
+    # same-game: the app sets its own price for the combination, so the row gives the price the app has to show
+    print("  SAME GAME (a same-game-parlay boost): legs that hit together more often than their separate prices say. The app sets the price, "
+          "so each row says what the app's price must be BEFORE the boost.")
+    try:
+        d = _sgp_rows(a.all)
+        d = d[~d["market"].isin(["pass_int"])]
+        if "locked" in d:
+            d = d[~d["locked"].astype(str).str.lower().isin(["true", "1"])]
+        tab, shown = None, 0
+        for gid, g in d.groupby("game_id"):
+            g = g.copy(); g["dec"] = g["odds"].map(american_to_decimal)
+            g = g[(g["dec"] >= american_to_decimal(-250)) & (g["dec"] <= american_to_decimal(250))]
+            if g["player"].nunique() < 2:
+                continue
+            g["p"] = [_sgp_leg_p(r) for _, r in g.iterrows()]
+            g["cost"] = 1 - g["market_prob"] * g["dec"]
+            g = g.sort_values("cost").drop_duplicates(["player", "market", "side"]).head(18)
+            if tab is None:
+                tab = sgp_corr_table(int(str(gid)[:4]) if str(gid)[:4].isdigit() else pd.Timestamp.now().year)
+            legs = [{"player": r["player"], "team": r["team"], "opp": r["opp"], "pos": {"FB": "RB"}.get(r["pos"], r["pos"]), "market": r["market"],
+                     "side": r["side"], "line": float(r["line"]), "game_id": gid, "p": float(r["p"]), "fair": float(r["market_prob"]),
+                     "dec": float(r["dec"]), "odds": int(r["odds"]), "label": f"{r['player']} {r['side']} {float(r['line']):g} {r['market']}"} for _, r in g.iterrows()]
+            best = {}
+            for n_ in (2, 3):
+                cand = []
+                for combo in itertools.combinations(legs, n_):
+                    if len({(c["player"], c["market"]) for c in combo}) < n_ or sum(c["side"] == "Under" for c in combo) > _under_max(n_):
+                        continue
+                    rhos = [sgp_rho(tab, combo[i], combo[j])[0] for i in range(n_) for j in range(i + 1, n_)]
+                    if min(rhos) < -0.02:
+                        continue
+                    cand.append((float(np.mean(rhos)), combo))
+                for _, combo in sorted(cand, key=lambda x: -x[0])[:12]:
+                    j_, i_, _n = sgp_joint(list(combo), tab)
+                    if n_ not in best or j_ / max(i_, 1e-9) > best[n_][0]:
+                        best[n_] = (j_ / max(i_, 1e-9), j_, combo)
+            for n_, (lift, j_, combo) in sorted(best.items()):
+                shown += 1
+                tk = {b: _sgp_take_if(j_, b, 0.0, PROFIT["use"]) for b in (25, 30, 50)}
+                game = str(gid).split("_", 2)[-1].replace("_", " @ ")
+                print(f"    {game}: {n_} legs | hit together about {j_:.0%} (x{lift:.2f} vs unrelated) | fair price {decimal_to_american(1 / max(j_, 1e-6)):+d} | "
+                      f"USE IT if the app shows at least {tk[25]:+d} with a 25% boost, {tk[30]:+d} with 30%, {tk[50]:+d} with 50%\n        "
+                      + " | ".join(f"{c['label']} ({c['odds']:+d})" for c in combo))
+                rows.append({"kind": "same-game", "game": game, "legs": n_, "fair_hit": round(j_, 4), "fair_price": decimal_to_american(1 / max(j_, 1e-6)),
+                             "take_if_25": tk[25], "take_if_30": tk[30], "take_if_50": tk[50], "ticket": " | ".join(f"{c['label']} ({c['odds']:+d})" for c in combo)})
+        if not shown:
+            print("    no game has two scored legs that move together")
+    except Exception as e:
+        print(f"    same-game rows not available ({e})")
+    print("  How to read it: find the row for the boost you have. One-leg-per-game rows: worth playing when your boost is at least the USE IT number. "
+          "Same-game rows: enter the legs in the app and play only if its price before the boost is at least the number shown for your boost size. "
+          "No boost = no bet.")
+    try:
+        json.dump(rows, open("menu.json", "w"))
+    except Exception:
+        pass
+
+
 def print_boost_spec(spec, allp, stake, cols, keys, used, a):
     """One boost -> its own parlay at its book, never reusing a leg (player) another boost already took."""
     boost, bbook = spec["pct"], spec["book"]
@@ -5366,6 +5469,7 @@ if __name__ == "__main__":
     sub.choices["parlay"].add_argument("--slip-out", default="slip.csv")
     sub.choices["parlay"].add_argument("--all-picks", action="store_true", help="NFL: ignore boosts+leans-only mode")
     sub.choices["parlay"].add_argument("--boost", type=float, help="profit boost %% (gets its own BOOST parlay)")
+    sub.choices["parlay"].add_argument("--menu", action="store_true", help="also print the BOOST MENU: cheapest ticket of each size and the boost it needs")
     sub.choices["parlay"].add_argument("--boosts", help='several boosts in one run, e.g. "fd30:3leg:+100:win25,fd25,dk30"')
     sub.choices["parlay"].add_argument("--fee", type=float, default=0.0, help="v15.33: add-on fee as %% of the stake (Bet Protect+ / Early Exit+ = 3)")
     sub.choices["parlay"].add_argument("--boost-book", default="draftkings", help="draftkings|fanduel (where the boost is)")
