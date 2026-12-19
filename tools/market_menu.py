@@ -77,7 +77,7 @@ def main():
             u = url.get((mu, mk, round(float(ln if mk != "total" else line), 1), side, bk)) or url.get((mu, mk, round(line, 1), side, bk))
             sides.append({"matchup": mu, "market": mk, "side": side, "line": ln, "book": bk, "odds": int(odds), "dec": dec(odds), "fair": p,
                           "n_others": n_o, "from_market": bool(oth is not None and n_o >= 2), "label": lab, "url": u or ""})
-    rows, gaps = [], []
+    rows, gaps, pool_rows = [], [], []
     for bk, bname in BOOKS.items():
         pool = [s for s in sides if s["book"] == bk and LEG_MIN <= s["odds"] <= LEG_MAX]
         best = {}
@@ -97,7 +97,13 @@ def main():
             rows.append({"kind": "cross-game", "league": a.league.upper(), "book": bname, "legs": n, "odds": am(d_), "fair_hit": round(f_, 4),
                          "no_boost_value": round(f_ * d_ - 1, 4), "boost_even": round(100 * need(0.0), 1), "boost_use": round(100 * need(USE), 1),
                          "ticket": " | ".join(f"{s['label']} ({s['odds']:+d})" for s in combo),
-                         "leg_list": [{"label": f"{s['label']} ({s['odds']:+d})", "url": s["url"], "book": bname} for s in combo]})
+                         "leg_list": [{"label": f"{s['label']} ({s['odds']:+d})", "url": s["url"], "book": bname, "who": s["matchup"] if s["market"] == "total" else s["side"],
+                                       "matchup": s["matchup"], "market": s["market"], "side": s["side"] if s["market"] == "total" else "Over", "line": s["line"], "odds": s["odds"]} for s in combo]})
+        # the night's candidate legs at this book (best side of each game, cheapest first): graded later so VPE can see
+        # which kinds of legs won and what the best ticket would have been
+        for s in ranked[:30]:
+            pool_rows.append([a.date, a.league.upper(), bname, s["matchup"] if s["market"] == "total" else s["side"], s["market"],
+                              s["side"] if s["market"] == "total" else "Over", s["line"], s["odds"], round(s["fair"], 4), "", s["matchup"]])
     for s in sides:
         edge = s["fair"] * s["dec"] - 1
         if s["from_market"] and s["n_others"] >= GAP_OTHERS and s["fair"] - 1 / s["dec"] >= GAP_MIN and LEG_MIN <= s["odds"] <= 400:
@@ -106,6 +112,7 @@ def main():
     gaps.sort(key=lambda r: -r[10])
     json.dump(rows, open(os.path.join(a.out_dir, f"menu_{a.league}.json"), "w"))
     json.dump(gaps, open(os.path.join(a.out_dir, f"gaps_{a.league}.json"), "w"))
+    json.dump(pool_rows, open(os.path.join(a.out_dir, f"pool_{a.league}.json"), "w"))
     games = len({s["matchup"] for s in sides})
     print(f"=== {a.league.upper()} BOOST MENU {a.date}: {games} game(s) not yet started ===")
     for r in rows:
