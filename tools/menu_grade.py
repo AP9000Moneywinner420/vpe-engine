@@ -241,7 +241,7 @@ def main():
         for c in best:
             bd *= dec(c[7])
         fair = [f(c[8], 0) for c in cand if c[9] in ("WIN", "LOSS")]
-        out["results"].append([k[0], k[1], k[2], n_, r[8], r[10], f(r[5]), " | ".join(f"{c[3]} {c[5]} {f(c[6], 0):g} {c[4]} ({int(f(c[7], 0)):+d})" for c in best) or "none of the candidates could make a winning ticket this size",
+        out["results"].append([k[0], k[1], k[2], n_, r[8], r[10], f(r[5]), " | ".join(f"{c[3]} {c[5]} {f(c[6], 0):g} {c[4]} ({int(f(c[7], 0)):+d})" for c in best) or ("no graded candidates saved for this book" if not cand else "none of the candidates could make a winning ticket this size"),
                                am(bd) if best else "", len(fair), sum(c[9] == "WIN" for c in cand), round(sum(fair) / len(fair), 4) if fair else ""])
     json.dump(out, open(a.out, "w"))
     # 4. the running record (everything graded so far, old and new)
