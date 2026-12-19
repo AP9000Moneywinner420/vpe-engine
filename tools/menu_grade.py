@@ -1,14 +1,19 @@
-"""VPE menu grader (12/19): closes the loop on the boost menu. Grades every menu ticket and every candidate leg, then
+"""VPE menu grader (12/19, v2): closes the loop on the boost menu. Grades every menu ticket and every candidate leg, then
 works out, with hindsight, the best ticket that night's candidates could have made for each book and number of legs.
 
   python menu_grade.py --log menu_log.json --pool menu_pool.json [--results menu_results.json] --engine-dir DIR --out menu_grade.json
 
---log / --pool / --results: the 'Menu log' (A:L), 'Menu pool' (A:K) and 'Menu results' (A:L) tabs as JSON (the get_values
+--log / --pool / --results: the 'Menu log' (A:L), 'Menu pool' (A:M) and 'Menu results' (A:N) tabs as JSON (the get_values
 result with its "values" list, or a list of rows; header row first). --engine-dir holds the pinned vpe_nba.py and
 vpe_nfl.py (used only to load box scores). Results come from free public files (sportsdataverse / nflverse); a game
 that is not final yet is left blank and picked up on a later run. Writes
   {"log": [{"row": n, "values": [result, legs_hit]}], "pool": [{"row": n, "values": [result]}], "results": [new rows]}
 and prints the running record. Report-only.
+
+v2: the menu Adrian sees (kind cross-game: legs judged by each book's own fair price) is graded next to the paper
+market-fair tickets (legs judged by the other books' fair price), and the two fair prices are scored against what
+happened. A prop is only called VOID once that player's team has a posted box score (a game that is simply not posted
+yet stays blank), and a ticket with a void or pushed leg is VOID, since the book would have repriced it.
 """
 import argparse, json, math, os, re, sys, urllib.request
 from collections import defaultdict
@@ -96,7 +101,7 @@ class Scores:
 
 class Props:
     def __init__(self, engine_dir):
-        self.dir, self.box, self.nfl, self.err, self.mods = engine_dir, {}, {}, {}, {}
+        self.dir, self.box, self.nfl, self.nfl_all, self.err, self.mods = engine_dir, {}, {}, {}, {}, {}
 
     def mod(self, name):
         if name not in self.mods:
@@ -112,19 +117,27 @@ class Props:
         V = self.mod("vpe_nba")
         if V is None or mk not in V.MARKETS:
             return None
-        if date not in self.box:
+        if "all" not in self.box:
             try:
-                b = V.load_box(V.season_for(pd.Timestamp(date)), max_age_hours=1)
-                self.box[date] = b[b["date"] == pd.Timestamp(date)]
+                self.box["all"] = V.load_box(V.season_for(pd.Timestamp(date)), max_age_hours=1)
             except Exception as e:
-                self.box[date] = None; self.err["nba box"] = f"{type(e).__name__}: {str(e)[:120]}"
-        b = self.box[date]
-        if b is None or b.empty:
+                self.box["all"] = None; self.err["nba box"] = f"{type(e).__name__}: {str(e)[:120]}"
+        ball = self.box["all"]
+        if ball is None or ball.empty:
             return None
-        r = b[b["_key"] == V.norm_name(who)]
-        if r.empty or not bool(r["played"].iloc[0]):
-            return "VOID"
-        return float(r[V.MARKETS[mk]].sum(axis=1).iloc[0])
+        b = ball[ball["date"] == pd.Timestamp(date)]
+        if b.empty:
+            return None
+        key = V.norm_name(who)
+        r = b[b["_key"] == key]
+        if not r.empty:
+            return float(r[V.MARKETS[mk]].sum(axis=1).iloc[0]) if bool(r["played"].iloc[0]) else "VOID"
+        # not in that night's box: void only if his team's game is posted (else the game is simply not in yet)
+        past = ball[(ball["_key"] == key) & (ball["date"] <= pd.Timestamp(date))]
+        if past.empty:
+            return None
+        team = past.sort_values("date")["team"].iloc[-1]
+        return "VOID" if (b["team"] == team).any() else None
 
     def nfl_val(self, date, who, mk):
         V = self.mod("vpe_nfl")
@@ -141,15 +154,24 @@ class Props:
                     s = V.load_stats(season, max_age_hours=1)
                     teams = set(g["home_team"]) | set(g["away_team"])
                     self.nfl[date] = s[(s["week"] == week) & s["team"].isin(teams)]
+                    self.nfl_all[date] = s[s["week"] <= week]
             except Exception as e:
                 self.nfl[date] = None; self.err["nfl stats"] = f"{type(e).__name__}: {str(e)[:120]}"
         s = self.nfl[date]
         if s is None or s.empty:
             return None
-        r = s[s["player_display_name"].map(V.norm_name) == V.norm_name(who)]
-        if r.empty:
-            return "VOID"
-        return float(r[V.MARKETS[mk]["cols"]].fillna(0).sum(axis=1).iloc[0])
+        key = V.norm_name(who)
+        r = s[s["player_display_name"].map(V.norm_name) == key]
+        if not r.empty:
+            return float(r[V.MARKETS[mk]["cols"]].fillna(0).sum(axis=1).iloc[0])
+        allw = self.nfl_all.get(date)
+        if allw is None:
+            return None
+        past = allw[allw["player_display_name"].map(V.norm_name) == key]
+        if past.empty:
+            return None
+        team = past.sort_values("week")["team"].iloc[-1]
+        return "VOID" if (s["team"] == team).any() else None
 
 
 def grade_leg(sport, date, who, mk, side, line, game, S, P):
@@ -193,7 +215,7 @@ def main():
     out = {"log": [], "pool": [], "results": []}
     # 1. candidate legs
     for n, r in enumerate(Pl, 1):
-        r += [""] * (11 - len(r))
+        r += [""] * (13 - len(r))
         if n == 1 or not re.match(r"\d{4}-\d\d-\d\d", str(r[0])) or str(r[9]).strip():
             continue
         g = grade_leg(str(r[1]), str(r[0])[:10], r[3], r[4], r[5], r[6], r[10], S, P)
@@ -212,8 +234,8 @@ def main():
         if not legs or any(g is None for g in gs):
             continue
         live = [g for g in gs if g not in ("VOID", "PUSH")]
-        res = "VOID" if not live else ("WIN" if all(g == "WIN" for g in live) else "LOSS")
-        hit = f"{sum(g == 'WIN' for g in gs)}/{len(gs)}" + (" (void or push leg dropped)" if len(live) < len(gs) else "")
+        res = "VOID" if len(live) < len(gs) else ("WIN" if all(g == "WIN" for g in live) else "LOSS")
+        hit = f"{sum(g == 'WIN' for g in gs)}/{len(gs)}" + (" (a leg was void or pushed: the book reprices the ticket, so it is not counted)" if len(live) < len(gs) else "")
         r[10], r[11] = res, hit
         out["log"].append({"row": n, "values": [res, hit]})
     # 3. hindsight: the best winning ticket the night's candidates could have made, per book and number of legs
@@ -222,6 +244,7 @@ def main():
     for r in Pl[1:]:
         if str(r[9]).strip():
             pool_by[(str(r[0])[:10], str(r[1]), str(r[2]).lower())].append(r)
+    shadow = {(str(r[0])[:10], str(r[1]), str(r[3]), str(r[4])): r for r in L[1:] if r[2] == "market-fair"}
     for r in L[1:]:
         if r[2] != "cross-game" or not str(r[10]).strip():
             continue
@@ -242,20 +265,22 @@ def main():
             bd *= dec(c[7])
         fair = [f(c[8], 0) for c in cand if c[9] in ("WIN", "LOSS")]
         out["results"].append([k[0], k[1], k[2], n_, r[8], r[10], f(r[5]), " | ".join(f"{c[3]} {c[5]} {f(c[6], 0):g} {c[4]} ({int(f(c[7], 0)):+d})" for c in best) or ("no graded candidates saved for this book" if not cand else "none of the candidates could make a winning ticket this size"),
-                               am(bd) if best else "", len(fair), sum(c[9] == "WIN" for c in cand), round(sum(fair) / len(fair), 4) if fair else ""])
+                               am(bd) if best else "", len(fair), sum(c[9] == "WIN" for c in cand), round(sum(fair) / len(fair), 4) if fair else "",
+                               (shadow.get(k) or [""] * 12)[8], (shadow.get(k) or [""] * 12)[10]])
     json.dump(out, open(a.out, "w"))
     # 4. the running record (everything graded so far, old and new)
     print(f"MENU GRADE: {len(out['log'])} menu ticket(s) and {len(out['pool'])} candidate leg(s) graded this run; {len(out['results'])} new hindsight row(s) -> {a.out}")
     T = defaultdict(lambda: [0, 0, 0.0, 0.0, 0.0, 0.0])
     for r in L[1:]:
-        if r[2] == "cross-game" and r[10] in ("WIN", "LOSS"):
-            t = T[(r[1], int(f(r[4], 1)))]; d_ = dec(r[5]); t[0] += 1; t[1] += r[10] == "WIN"; t[5] += f(r[6], 0) or 0
+        if r[2] in ("cross-game", "market-fair") and r[10] in ("WIN", "LOSS"):
+            t = T[(r[1], r[2], int(f(r[4], 1)))]; d_ = dec(r[5]); t[0] += 1; t[1] += r[10] == "WIN"; t[5] += f(r[6], 0) or 0
             for i, b in enumerate((0.0, 0.3, 0.5)):
                 t[2 + i] += (d_ - 1) * (1 + b) if r[10] == "WIN" else -1.0
     if T:
-        print("  MENU TICKETS (one leg per game), at 1 unit each: sport legs | record | fair price expected | return with no boost / 30% / 50%")
-        for (sp, n_), (c, w, u0, u3, u5, e) in sorted(T.items()):
-            print(f"    {sp:<6} {n_} | {w}-{c - w} | {e:.1f} wins expected | {100 * u0 / c:+.0f}% / {100 * u3 / c:+.0f}% / {100 * u5 / c:+.0f}%" + ("" if c >= 30 else "  (under 30 tickets: too early)"))
+        print("  MENU TICKETS (one leg per game), at 1 unit each: sport, how the legs were priced, legs | record | wins its fair price expected | return with no boost / 30% / 50%")
+        for (sp, kind, n_), (c, w, u0, u3, u5, e) in sorted(T.items()):
+            how = "other books' fair (paper)" if kind == "market-fair" else ("other books' fair (the menu)" if sp in ("NHL", "NCAAB") else "book's own fair (the menu)")
+            print(f"    {sp:<6} {how:<27} {n_} | {w}-{c - w} | {e:.1f} wins expected | {100 * u0 / c:+.0f}% / {100 * u3 / c:+.0f}% / {100 * u5 / c:+.0f}%" + ("" if c >= 30 else "  (under 30 tickets: too early)"))
     SG = defaultdict(lambda: [0, 0, 0.0])
     for r in L[1:]:
         if r[2] == "same-game" and r[10] in ("WIN", "LOSS"):
@@ -268,13 +293,27 @@ def main():
             o = f(r[7], 0) or 0
             band = "favourite (-150 or shorter)" if o <= -150 else ("near even (-149 to +100)" if o <= 100 else "underdog (+101 or longer)")
             kind = "game line" if r[4] in ("ml", "spread", "total") else ("prop " + str(r[5]))
-            for key in ((r[1], "price: " + band), (r[1], "type: " + kind)):
-                t = B[key]; t[0] += 1; t[1] += r[9] == "WIN"; t[2] += f(r[8], 0) or 0; t[3] += (dec(o) - 1) if r[9] == "WIN" else -1.0
+            keys = [(r[1], "price: " + band, 8), (r[1], "type: " + kind, 8)]
+            pb = str(r[12]).strip() if len(r) > 12 else ""
+            if pb in ("book", "both"):
+                keys.append((r[1], "picked by: the book's own fair", 8))
+            if pb in ("market", "both") and f(r[11]) is not None:
+                keys.append((r[1], "picked by: other books' fair", 11))
+            for sp_, sl_, col in keys:
+                t = B[(sp_, sl_)]; t[0] += 1; t[1] += r[9] == "WIN"; t[2] += f(r[col], 0) or 0; t[3] += (dec(o) - 1) if r[9] == "WIN" else -1.0
     if B:
         print("  WHICH CANDIDATE LEGS WON: sport | slice | legs | hit vs fair price | return per $1 with no boost")
         for (sp, sl), (c, w, e, u) in sorted(B.items()):
             se = 100 * math.sqrt(max(w / c * (1 - w / c), 1e-9) / c)
             print(f"    {sp:<6} {sl:<34} {c:>4} | {100 * w / c:.1f}% vs {100 * e / c:.1f}% (+/- {se:.1f}) | {100 * u / c:+.1f}%" + ("" if c >= 200 else "  (too early)"))
+    FC = defaultdict(lambda: [0, 0.0, 0.0, 0.0, 0.0, 0])
+    for r in Pl[1:]:
+        if len(r) > 11 and r[9] in ("WIN", "LOSS") and f(r[8]) is not None and f(r[11]) is not None:
+            y = 1.0 if r[9] == "WIN" else 0.0; t = FC[r[1]]
+            t[0] += 1; t[1] += (f(r[8]) - y) ** 2; t[2] += (f(r[11]) - y) ** 2; t[3] += f(r[8]); t[4] += f(r[11]); t[5] += int(y)
+    for sp, (c, b1, b2, e1, e2, w) in sorted(FC.items()):
+        print(f"  WHICH FAIR PRICE IS CLOSER {sp}: {c} legs priced both ways | won {w} | book's own fair expected {e1:.1f} (error score {b1 / c:.4f}) | "
+              f"other books' fair expected {e2:.1f} (error score {b2 / c:.4f}); lower error = closer" + ("" if c >= 300 else "  (too early)"))
     HB = defaultdict(lambda: [0, 0, 0.0, 0.0])
     for r in R[1:] + out["results"]:
         if len(r) > 8 and r[5] in ("WIN", "LOSS"):
